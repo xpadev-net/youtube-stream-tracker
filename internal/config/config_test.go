@@ -6,8 +6,28 @@ import (
 	"time"
 )
 
+// clearEnv blanks every variable the loaders read so tests do not depend on
+// the caller's shell (empty means "use default").
+func clearEnv(t *testing.T) {
+	t.Helper()
+	for _, k := range []string{
+		"PORT", "ENVIRONMENT", "API_KEY", "INTERNAL_API_KEY", "WEBHOOK_SIGNING_KEY",
+		"IN_CLUSTER", "MAX_MONITORS", "RECONCILE_ON_BOOT", "GATEWAY_RECONCILE_TIMEOUT",
+		"RECONCILE_TIMEOUT", "RECONCILE_INTERVAL", "SCHEDULE_LEAD_TIME", "READ_TIMEOUT",
+		"READ_HEADER_TIMEOUT", "WRITE_TIMEOUT", "SHUTDOWN_TIMEOUT", "TRUSTED_PROXIES",
+		"MONITOR_ID", "STREAM_URL", "CALLBACK_URL", "CONFIG_JSON", "METADATA_JSON",
+		"WAITING_MODE_INITIAL_INTERVAL", "WAITING_MODE_DELAYED_INTERVAL",
+		"MANIFEST_FETCH_TIMEOUT", "MANIFEST_REFRESH_INTERVAL", "SEGMENT_FETCH_TIMEOUT",
+		"SEGMENT_MAX_BYTES", "ANALYSIS_INTERVAL", "BLACKOUT_THRESHOLD",
+		"SILENCE_THRESHOLD", "DELAY_THRESHOLD",
+	} {
+		t.Setenv(k, "")
+	}
+}
+
 func setGatewayBase(t *testing.T) {
 	t.Helper()
+	clearEnv(t)
 	t.Setenv("API_KEY", "a")
 	t.Setenv("INTERNAL_API_KEY", "b")
 	t.Setenv("WEBHOOK_SIGNING_KEY", "c")
@@ -98,6 +118,7 @@ func TestLoadGatewayConfigReportsAllErrors(t *testing.T) {
 }
 
 func TestLoadGatewayConfigRequiredKeys(t *testing.T) {
+	clearEnv(t)
 	if _, err := LoadGatewayConfig(); err == nil || !strings.Contains(err.Error(), "API_KEY is required") {
 		t.Fatalf("got %v", err)
 	}
@@ -105,6 +126,7 @@ func TestLoadGatewayConfigRequiredKeys(t *testing.T) {
 
 func setWorkerBase(t *testing.T) {
 	t.Helper()
+	clearEnv(t)
 	t.Setenv("MONITOR_ID", "m")
 	t.Setenv("STREAM_URL", "https://www.youtube.com/watch?v=x")
 	t.Setenv("CALLBACK_URL", "http://gw/cb")

@@ -9,7 +9,7 @@ data:
   {{- /* reconcileTimeout may be a bare number of seconds (legacy) or a Go duration string */}}
   {{- $reconcileTimeout := .Values.monitoring.reconcileTimeout }}
   {{- if or (kindIs "float64" $reconcileTimeout) (kindIs "int" $reconcileTimeout) (kindIs "int64" $reconcileTimeout) }}
-  {{- $reconcileTimeout = printf "%ds" (int $reconcileTimeout) }}
+  {{- $reconcileTimeout = printf "%vs" $reconcileTimeout }}
   {{- end }}
   GATEWAY_RECONCILE_TIMEOUT: {{ $reconcileTimeout | quote }}
   RECONCILE_TIMEOUT: {{ $reconcileTimeout | quote }}
