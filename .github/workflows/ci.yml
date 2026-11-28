@@ -57,6 +57,12 @@ jobs:
         run: helm template stream-monitor helm/stream-monitor > /dev/null
       - name: Helm template (networkPolicy enabled)
         run: helm template stream-monitor helm/stream-monitor --set networkPolicy.enabled=true > /dev/null
+      - name: Helm template (gateway replicaCount guard)
+        run: |
+          if helm template stream-monitor helm/stream-monitor --set gateway.replicaCount=2 >/dev/null 2>&1; then
+            echo "replicaCount=2 should fail without acknowledgeMultiReplicaRaces"; exit 1
+          fi
+          helm template stream-monitor helm/stream-monitor --set gateway.replicaCount=2 --set gateway.acknowledgeMultiReplicaRaces=true > /dev/null
       - name: Helm template (terminalRetention values)
         run: |
           check() { # $1: expected value, rest: helm args

@@ -11,6 +11,12 @@ import (
 type fakeGCStore struct {
 	mons    []*model.Monitor
 	deleted []string
+	stamps  int
+}
+
+func (f *fakeGCStore) StampMissingTerminalTransitionTimes(_ context.Context, _ time.Time) (int, error) {
+	f.stamps++
+	return 0, nil
 }
 
 func (f *fakeGCStore) ListTerminalOlderThan(_ context.Context, cutoff time.Time) ([]*model.Monitor, error) {
@@ -43,6 +49,9 @@ func TestTerminalCollectorTick(t *testing.T) {
 	c.tick(context.Background())
 	if len(f.deleted) != 1 || f.deleted[0] != "old" {
 		t.Fatalf("deleted = %v, want [old]", f.deleted)
+	}
+	if f.stamps != 1 {
+		t.Fatalf("stamps = %d, want 1 (stamp runs before listing)", f.stamps)
 	}
 }
 
