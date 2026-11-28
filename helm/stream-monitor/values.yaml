@@ -70,6 +70,8 @@ monitoring:
   maxMonitors: 50
   # Reconciliation timeout in seconds
   reconcileTimeout: 30
+  # How far ahead of scheduled_start_time a reservation gets its worker Pod (Go duration)
+  scheduleLeadTime: "10m"
   # Optional webhook URL for reconciliation errors
   reconciliationWebhookUrl: ""
 

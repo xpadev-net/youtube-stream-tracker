@@ -36,6 +36,9 @@ type GatewayConfig struct {
 	ReconcileOnBoot   bool
 	ReconcileTimeout  time.Duration
 	ReconcileInterval time.Duration
+	// ScheduleLeadTime is how far ahead of scheduled_start_time a reservation
+	// is promoted to a Pod-backed monitor.
+	ScheduleLeadTime time.Duration
 
 	// Timeouts
 	ReadTimeout     time.Duration
@@ -110,6 +113,7 @@ func LoadGatewayConfig() (*GatewayConfig, error) {
 		ReconcileOnBoot:                   getEnvBool("RECONCILE_ON_BOOT", true),
 		ReconcileTimeout:                  reconcileTimeout,
 		ReconcileInterval:                 getEnvDuration("RECONCILE_INTERVAL", 5*time.Minute),
+		ScheduleLeadTime:                  getEnvDuration("SCHEDULE_LEAD_TIME", 10*time.Minute),
 		ReadTimeout:                       getEnvDuration("READ_TIMEOUT", 30*time.Second),
 		WriteTimeout:                      getEnvDuration("WRITE_TIMEOUT", 30*time.Second),
 		ShutdownTimeout:                   getEnvDuration("SHUTDOWN_TIMEOUT", 30*time.Second),

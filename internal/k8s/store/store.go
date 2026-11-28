@@ -41,6 +41,9 @@ var (
 	ErrMonitorNotFound  = errors.New("monitor not found")
 	ErrDuplicateMonitor = errors.New("duplicate monitor for stream URL")
 	ErrMonitorNotActive = errors.New("monitor is not in an active state")
+	// ErrInvalidSchedule means the live spec would end up with
+	// scheduledEndTime not after scheduledStartTime.
+	ErrInvalidSchedule = errors.New("scheduled_end_time must be after scheduled_start_time")
 )
 
 // LabelStreamURLHash is the label key holding StreamURLHash(spec.streamURL),
@@ -245,6 +248,7 @@ func StreamMonitorSpecFromConfig(streamURL, callbackURL string, cfg model.Monito
 		StartDelayToleranceSec: cfg.StartDelayToleranceSec,
 	}
 	spec.ScheduledStartTime = metav1TimePtr(cfg.ScheduledStartTime)
+	spec.ScheduledEndTime = metav1TimePtr(cfg.ScheduledEndTime)
 	return spec
 }
 
@@ -403,34 +407,51 @@ func (s *Store) UpdateStatus(ctx context.Context, id string, status model.Monito
 // matching the semantics the old `UPDATE ... WHERE status = $x` SQL gave
 // internal/k8s/reconcile.go and internal/k8s/watcher.go.
 func (s *Store) UpdateStatusWithCondition(ctx context.Context, id string, current, next model.MonitorStatus) (bool, error) {
+	_, ok, err := s.TransitionStatus(ctx, id, current, next)
+	return ok, err
+}
+
+// TransitionStatus is UpdateStatusWithCondition, but on success it also
+// returns the monitor as written by that same live update. Callers that act
+// on the monitor's spec right after winning the transition (e.g. creating a
+// Pod when promoting a reservation) must use this instead of a cached copy:
+// the object's resourceVersion was checked by the write, so the returned
+// spec cannot be stale. Returns (nil, false, nil) when the transition did
+// not happen.
+func (s *Store) TransitionStatus(ctx context.Context, id string, current, next model.MonitorStatus) (*model.Monitor, bool, error) {
 	live, err := s.getLive(ctx, id)
 	if err != nil {
 		if errors.Is(err, ErrMonitorNotFound) {
-			return false, nil
+			return nil, false, nil
 		}
-		return false, err
+		return nil, false, err
 	}
 
 	phase, found, err := unstructured.NestedString(live.Object, "status", "phase")
 	if err != nil {
-		return false, fmt.Errorf("read current phase: %w", err)
+		return nil, false, fmt.Errorf("read current phase: %w", err)
 	}
 	if !found || model.MonitorStatus(phase) != current {
-		return false, nil
+		return nil, false, nil
 	}
 
 	if err := unstructured.SetNestedField(live.Object, string(next), "status", "phase"); err != nil {
-		return false, fmt.Errorf("set phase: %w", err)
+		return nil, false, fmt.Errorf("set phase: %w", err)
 	}
 
-	if _, err := s.dyn.Resource(v1alpha1.GVR).Namespace(s.namespace).UpdateStatus(ctx, live, metav1.UpdateOptions{}); err != nil {
+	updated, err := s.dyn.Resource(v1alpha1.GVR).Namespace(s.namespace).UpdateStatus(ctx, live, metav1.UpdateOptions{})
+	if err != nil {
 		if k8serrors.IsConflict(err) || k8serrors.IsNotFound(err) {
-			return false, nil
+			return nil, false, nil
 		}
-		return false, fmt.Errorf("update status: %w", err)
+		return nil, false, fmt.Errorf("update status: %w", err)
 	}
 
-	return true, nil
+	sm, err := fromUnstructured(updated)
+	if err != nil {
+		return nil, false, fmt.Errorf("convert from unstructured: %w", err)
+	}
+	return toMonitor(sm), true, nil
 }
 
 // UpdatePodName sets status.podName for the given monitor, retrying on a
@@ -562,10 +583,40 @@ func (s *Store) GetActiveMonitors(ctx context.Context) ([]*model.Monitor, error)
 	return monitors, nil
 }
 
-// CountActiveMonitors returns the count of active monitors.
+// ListScheduled returns all monitors in the "scheduled" phase (reservations
+// that have no worker Pod yet) from the informer's local cache, oldest first.
+// It is deliberately separate from GetActiveMonitors: the reconciler's
+// missing-Pod pass iterates GetActiveMonitors and must not try to create or
+// flag Pods for reservations.
+func (s *Store) ListScheduled(ctx context.Context) ([]*model.Monitor, error) {
+	objs, err := s.informer.GetIndexer().ByIndex(indexPhase, string(model.StatusScheduled))
+	if err != nil {
+		return nil, fmt.Errorf("list scheduled: %w", err)
+	}
+	monitors := make([]*model.Monitor, 0, len(objs))
+	for _, obj := range objs {
+		u, ok := obj.(*unstructured.Unstructured)
+		if !ok {
+			continue
+		}
+		sm, err := fromUnstructured(u)
+		if err != nil {
+			continue
+		}
+		monitors = append(monitors, toMonitor(sm))
+	}
+	sort.Slice(monitors, func(i, j int) bool {
+		return monitors[i].CreatedAt.Before(monitors[j].CreatedAt)
+	})
+	return monitors, nil
+}
+
+// CountActiveMonitors returns the count of active monitors, including
+// "scheduled" reservations (see model.MonitorStatus.IsActive) even though
+// GetActiveMonitors deliberately excludes them.
 func (s *Store) CountActiveMonitors(ctx context.Context) (int, error) {
 	count := 0
-	for _, status := range []model.MonitorStatus{model.StatusInitializing, model.StatusWaiting, model.StatusMonitoring} {
+	for _, status := range []model.MonitorStatus{model.StatusInitializing, model.StatusWaiting, model.StatusMonitoring, model.StatusScheduled} {
 		objs, err := s.informer.GetIndexer().ByIndex(indexPhase, string(status))
 		if err != nil {
 			return 0, fmt.Errorf("list by phase %s: %w", status, err)
@@ -623,19 +674,29 @@ func (s *Store) UpdateMonitor(ctx context.Context, id string, p UpdateMonitorPar
 			if err := unstructured.SetNestedField(live.Object, int64(p.Config.StartDelayToleranceSec), "spec", "startDelayToleranceSec"); err != nil {
 				return fmt.Errorf("set startDelayToleranceSec: %w", err)
 			}
-			if p.Config.ScheduledStartTime != nil {
-				mt := metav1.NewTime(*p.Config.ScheduledStartTime)
-				b, err := json.Marshal(mt)
-				if err != nil {
-					return fmt.Errorf("marshal scheduledStartTime: %w", err)
+			for field, t := range map[string]*time.Time{
+				"scheduledStartTime": p.Config.ScheduledStartTime,
+				"scheduledEndTime":   p.Config.ScheduledEndTime,
+			} {
+				if t == nil {
+					continue
 				}
-				var raw string
-				if err := json.Unmarshal(b, &raw); err != nil {
-					return fmt.Errorf("unmarshal scheduledStartTime: %w", err)
+				raw := t.UTC().Format(time.RFC3339)
+				if err := unstructured.SetNestedField(live.Object, raw, "spec", field); err != nil {
+					return fmt.Errorf("set %s: %w", field, err)
 				}
-				if err := unstructured.SetNestedField(live.Object, raw, "spec", "scheduledStartTime"); err != nil {
-					return fmt.Errorf("set scheduledStartTime: %w", err)
-				}
+			}
+		}
+
+		// Validate against the live spec (not the possibly stale cache the
+		// handler merged from): the CRD schema does not enforce ordering.
+		startStr, _, _ := unstructured.NestedString(live.Object, "spec", "scheduledStartTime")
+		endStr, _, _ := unstructured.NestedString(live.Object, "spec", "scheduledEndTime")
+		if startStr != "" && endStr != "" {
+			st, e1 := time.Parse(time.RFC3339, startStr)
+			et, e2 := time.Parse(time.RFC3339, endStr)
+			if e1 == nil && e2 == nil && !et.After(st) {
+				return ErrInvalidSchedule
 			}
 		}
 
@@ -654,6 +715,9 @@ func (s *Store) UpdateMonitor(ctx context.Context, id string, p UpdateMonitorPar
 	if err != nil {
 		if errors.Is(err, ErrMonitorNotActive) {
 			return nil, ErrMonitorNotActive
+		}
+		if errors.Is(err, ErrInvalidSchedule) {
+			return nil, ErrInvalidSchedule
 		}
 		if errors.Is(err, ErrMonitorNotFound) || k8serrors.IsNotFound(err) {
 			return nil, ErrMonitorNotFound

@@ -255,3 +255,102 @@ func TestListNegativeOffsetDoesNotPanic(t *testing.T) {
 		t.Fatalf("len(monitors) = %d, want 1", len(monitors))
 	}
 }
+
+func TestScheduledReservation(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+
+	start := time.Now().Add(time.Hour).UTC().Truncate(time.Second)
+	end := start.Add(time.Hour)
+	cfg := model.DefaultMonitorConfig()
+	cfg.ScheduledStartTime = &start
+	cfg.ScheduledEndTime = &end
+
+	m, err := s.Create(ctx, CreateMonitorParams{
+		ID:           "mon-sched",
+		StreamURL:    "https://www.youtube.com/watch?v=sched",
+		CallbackURL:  "https://example.com/cb",
+		Config:       cfg,
+		InitialPhase: model.StatusScheduled,
+	})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if m.Config.ScheduledEndTime == nil || !m.Config.ScheduledEndTime.Equal(end) {
+		t.Fatalf("ScheduledEndTime not round-tripped: %v", m.Config.ScheduledEndTime)
+	}
+	waitForStatus(t, s, "mon-sched", model.StatusScheduled)
+
+	list, err := s.ListScheduled(ctx)
+	if err != nil || len(list) != 1 || list[0].ID != "mon-sched" {
+		t.Fatalf("ListScheduled = %v, %v", list, err)
+	}
+	active, _ := s.GetActiveMonitors(ctx)
+	if len(active) != 0 {
+		t.Errorf("GetActiveMonitors must exclude scheduled, got %d", len(active))
+	}
+	if n, _ := s.CountActiveMonitors(ctx); n != 1 {
+		t.Errorf("CountActiveMonitors = %d, want 1", n)
+	}
+	// A reservation blocks a duplicate for the same stream URL.
+	_, err = s.Create(ctx, CreateMonitorParams{
+		ID: "mon-dup", StreamURL: "https://www.youtube.com/watch?v=sched",
+		CallbackURL: "https://example.com/cb", Config: model.DefaultMonitorConfig(),
+		InitialPhase: model.StatusInitializing,
+	})
+	if !errors.Is(err, ErrDuplicateMonitor) {
+		t.Errorf("duplicate err = %v, want ErrDuplicateMonitor", err)
+	}
+}
+
+func TestUpdateMonitorRejectsInvertedSchedule(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+
+	start := time.Now().Add(time.Hour).UTC().Truncate(time.Second)
+	end := start.Add(time.Hour)
+	cfg := model.DefaultMonitorConfig()
+	cfg.ScheduledStartTime, cfg.ScheduledEndTime = &start, &end
+	if _, err := s.Create(ctx, CreateMonitorParams{
+		ID: "mon-inv", StreamURL: "https://www.youtube.com/watch?v=inv",
+		CallbackURL: "https://example.com/cb", Config: cfg, InitialPhase: model.StatusScheduled,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Update carries only a later start; the stored end must still be checked.
+	later := end.Add(time.Hour)
+	upd := model.DefaultMonitorConfig()
+	upd.ScheduledStartTime = &later
+	_, err := s.UpdateMonitor(ctx, "mon-inv", UpdateMonitorParams{Config: &upd})
+	if !errors.Is(err, ErrInvalidSchedule) {
+		t.Fatalf("err = %v, want ErrInvalidSchedule", err)
+	}
+}
+
+func TestTransitionStatusReturnsLiveMonitor(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	start := time.Now().Add(time.Hour).UTC().Truncate(time.Second)
+	cfg := model.DefaultMonitorConfig()
+	cfg.ScheduledStartTime = &start
+	if _, err := s.Create(ctx, CreateMonitorParams{
+		ID: "mon-tr", StreamURL: "https://www.youtube.com/watch?v=tr",
+		CallbackURL: "https://example.com/cb", Config: cfg, InitialPhase: model.StatusScheduled,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Wrong expected phase: no transition, no monitor.
+	m, ok, err := s.TransitionStatus(ctx, "mon-tr", model.StatusWaiting, model.StatusInitializing)
+	if err != nil || ok || m != nil {
+		t.Fatalf("mismatch: m=%v ok=%v err=%v", m, ok, err)
+	}
+	m, ok, err = s.TransitionStatus(ctx, "mon-tr", model.StatusScheduled, model.StatusInitializing)
+	if err != nil || !ok || m == nil {
+		t.Fatalf("transition: m=%v ok=%v err=%v", m, ok, err)
+	}
+	if m.Status != model.StatusInitializing || m.Config.ScheduledStartTime == nil || !m.Config.ScheduledStartTime.Equal(start) {
+		t.Errorf("returned monitor wrong: %+v", m)
+	}
+}

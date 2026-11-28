@@ -34,6 +34,17 @@ var validMonitorStatuses = map[model.MonitorStatus]bool{
 	model.StatusError:        true,
 }
 
+// listableMonitorStatuses is validMonitorStatuses plus "scheduled": clients
+// may filter the list by reservation, but workers must not be able to report
+// that phase through UpdateMonitorStatus.
+var listableMonitorStatuses = func() map[model.MonitorStatus]bool {
+	m := map[model.MonitorStatus]bool{model.StatusScheduled: true}
+	for k, v := range validMonitorStatuses {
+		m[k] = v
+	}
+	return m
+}()
+
 var validStreamStatuses = map[model.StreamStatus]bool{
 	model.StreamStatusUnknown:   true,
 	model.StreamStatusScheduled: true,
@@ -58,10 +69,13 @@ type Handler struct {
 	secretsName                string
 	internalAPIKeySecretKey    string
 	webhookSigningKeySecretKey string
+	// scheduleLeadTime: reservations whose scheduled_start_time is further
+	// away than this get no Pod until the SchedulePromoter promotes them.
+	scheduleLeadTime time.Duration
 }
 
 // NewHandler creates a new API handler.
-func NewHandler(repo *store.Store, maxMonitors int, reconciler *k8s.Reconciler, internalAPIKey, webhookSigningKey, secretsName, internalAPIKeySecretKey, webhookSigningKeySecretKey string) *Handler {
+func NewHandler(repo *store.Store, maxMonitors int, reconciler *k8s.Reconciler, internalAPIKey, webhookSigningKey, secretsName, internalAPIKeySecretKey, webhookSigningKeySecretKey string, scheduleLeadTime time.Duration) *Handler {
 	return &Handler{
 		repo:                       repo,
 		maxMonitors:                maxMonitors,
@@ -71,6 +85,7 @@ func NewHandler(repo *store.Store, maxMonitors int, reconciler *k8s.Reconciler, 
 		secretsName:                secretsName,
 		internalAPIKeySecretKey:    internalAPIKeySecretKey,
 		webhookSigningKeySecretKey: webhookSigningKeySecretKey,
+		scheduleLeadTime:           scheduleLeadTime,
 	}
 }
 
@@ -89,6 +104,7 @@ type MonitorConfigRequest struct {
 	SilenceThresholdSec    *int       `json:"silence_threshold_sec,omitempty"`
 	SilenceDBThreshold     *float64   `json:"silence_db_threshold,omitempty"`
 	ScheduledStartTime     *time.Time `json:"scheduled_start_time,omitempty"`
+	ScheduledEndTime       *time.Time `json:"scheduled_end_time,omitempty"`
 	StartDelayToleranceSec *int       `json:"start_delay_tolerance_sec,omitempty"`
 }
 
@@ -150,6 +166,15 @@ func (h *Handler) CreateMonitor(c *gin.Context) {
 		metadata, _ = json.Marshal(req.Metadata)
 	}
 
+	// A far-future scheduled_start_time makes this a reservation: no Pod is
+	// created now; the SchedulePromoter promotes it once the start time is
+	// within scheduleLeadTime. Otherwise behavior is unchanged.
+	initialPhase := model.StatusInitializing
+	deferPodCreation := shouldDeferPodCreation(config, time.Now(), h.scheduleLeadTime)
+	if deferPodCreation {
+		initialPhase = model.StatusScheduled
+	}
+
 	// Create monitor
 	monitorID := ids.NewMonitorID()
 	monitor, err := h.repo.Create(c.Request.Context(), store.CreateMonitorParams{
@@ -158,7 +183,7 @@ func (h *Handler) CreateMonitor(c *gin.Context) {
 		CallbackURL:  req.CallbackURL,
 		Config:       config,
 		Metadata:     metadata,
-		InitialPhase: model.StatusInitializing,
+		InitialPhase: initialPhase,
 	})
 	if err != nil {
 		if errors.Is(err, store.ErrDuplicateMonitor) {
@@ -175,6 +200,15 @@ func (h *Handler) CreateMonitor(c *gin.Context) {
 		zap.String("monitor_id", monitor.ID),
 		zap.String("stream_url", monitor.StreamURL),
 	)
+
+	if deferPodCreation {
+		httpapi.RespondCreated(c, CreateMonitorResponse{
+			MonitorID: monitor.ID,
+			Status:    string(monitor.Status),
+			CreatedAt: monitor.CreatedAt.Format(time.RFC3339),
+		})
+		return
+	}
 
 	if h.reconciler == nil {
 		log.Error("k8s reconciler not configured")
@@ -348,7 +382,7 @@ func (h *Handler) ListMonitors(c *gin.Context) {
 
 	if status := c.Query("status"); status != "" {
 		s := model.MonitorStatus(status)
-		if !validMonitorStatuses[s] {
+		if !listableMonitorStatuses[s] {
 			httpapi.RespondValidationError(c, "Invalid status value")
 			return
 		}
@@ -662,6 +696,10 @@ func (h *Handler) PatchMonitor(c *gin.Context) {
 				"Monitor is not in an active state and cannot be updated")
 			return
 		}
+		if errors.Is(err, store.ErrInvalidSchedule) {
+			httpapi.RespondError(c, http.StatusBadRequest, httpapi.ErrCodeInvalidConfig, err.Error())
+			return
+		}
 		log.Error("failed to update monitor", zap.Error(err))
 		httpapi.RespondInternalError(c, "Failed to update monitor")
 		return
@@ -677,6 +715,13 @@ func (h *Handler) PatchMonitor(c *gin.Context) {
 		Status:    string(updated.Status),
 		CreatedAt: updated.CreatedAt.Format(time.RFC3339),
 	})
+}
+
+// shouldDeferPodCreation reports whether a new monitor is a reservation: it
+// has a scheduled_start_time further than leadTime from now, so no worker
+// Pod is created until the SchedulePromoter promotes it.
+func shouldDeferPodCreation(cfg model.MonitorConfig, now time.Time, leadTime time.Duration) bool {
+	return cfg.ScheduledStartTime != nil && cfg.ScheduledStartTime.Sub(now) > leadTime
 }
 
 func applyConfigOverrides(base model.MonitorConfig, overrides *MonitorConfigRequest) model.MonitorConfig {
@@ -696,7 +741,12 @@ func applyConfigOverrides(base model.MonitorConfig, overrides *MonitorConfigRequ
 		base.SilenceDBThreshold = *overrides.SilenceDBThreshold
 	}
 	if overrides.ScheduledStartTime != nil {
-		base.ScheduledStartTime = overrides.ScheduledStartTime
+		t := overrides.ScheduledStartTime.UTC().Truncate(time.Second)
+		base.ScheduledStartTime = &t
+	}
+	if overrides.ScheduledEndTime != nil {
+		t := overrides.ScheduledEndTime.UTC().Truncate(time.Second)
+		base.ScheduledEndTime = &t
 	}
 	if overrides.StartDelayToleranceSec != nil {
 		base.StartDelayToleranceSec = *overrides.StartDelayToleranceSec

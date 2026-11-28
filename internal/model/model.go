@@ -25,9 +25,11 @@ const (
 	StatusError        MonitorStatus = "error"
 )
 
-// IsActive returns true if the status is considered active.
+// IsActive returns true if the status is considered active. A "scheduled"
+// reservation counts as active: it consumes a MAX_MONITORS slot and blocks
+// duplicate registrations for the same stream URL even though no Pod exists yet.
 func (s MonitorStatus) IsActive() bool {
-	return s == StatusInitializing || s == StatusWaiting || s == StatusMonitoring
+	return s == StatusInitializing || s == StatusWaiting || s == StatusMonitoring || s == StatusScheduled
 }
 
 // HealthStatus represents health status of video/audio.
@@ -57,6 +59,7 @@ type MonitorConfig struct {
 	SilenceThresholdSec    int        `json:"silence_threshold_sec"`
 	SilenceDBThreshold     float64    `json:"silence_db_threshold"`
 	ScheduledStartTime     *time.Time `json:"scheduled_start_time,omitempty"`
+	ScheduledEndTime       *time.Time `json:"scheduled_end_time,omitempty"`
 	StartDelayToleranceSec int        `json:"start_delay_tolerance_sec"`
 }
 
@@ -76,6 +79,9 @@ func (c MonitorConfig) Validate() error {
 	}
 	if c.StartDelayToleranceSec < 0 {
 		return fmt.Errorf("start_delay_tolerance_sec must be non-negative")
+	}
+	if c.ScheduledStartTime != nil && c.ScheduledEndTime != nil && !c.ScheduledEndTime.After(*c.ScheduledStartTime) {
+		return fmt.Errorf("scheduled_end_time must be after scheduled_start_time")
 	}
 	return nil
 }

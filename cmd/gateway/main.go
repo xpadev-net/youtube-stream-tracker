@@ -97,6 +97,7 @@ func main() {
 		cfg.GatewaySecretsName,
 		cfg.GatewayInternalAPIKeySecretKey,
 		cfg.GatewayWebhookSigningKeySecretKey,
+		cfg.ScheduleLeadTime,
 	)
 
 	// Run reconciliation on boot if enabled

@@ -6,10 +6,12 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/xpadev-net/youtube-stream-tracker/internal/ids"
 	"github.com/xpadev-net/youtube-stream-tracker/internal/k8s/store"
+	"github.com/xpadev-net/youtube-stream-tracker/internal/model"
 )
 
 func TestIsValidYouTubeWatchURL(t *testing.T) {
@@ -66,7 +68,7 @@ func TestIsValidYouTubeWatchURL(t *testing.T) {
 
 func TestNewHandler(t *testing.T) {
 	repo := &store.Store{}
-	handler := NewHandler(repo, 50, nil, "internal-key", "signing-key", "stream-monitor-secrets", "internal-api-key", "webhook-signing-key")
+	handler := NewHandler(repo, 50, nil, "internal-key", "signing-key", "stream-monitor-secrets", "internal-api-key", "webhook-signing-key", 10*time.Minute)
 
 	if handler.repo != repo {
 		t.Error("NewHandler() repo not set correctly")
@@ -115,7 +117,7 @@ func TestCreateMonitorRequest(t *testing.T) {
 func TestUpdateMonitorStatusValidation(t *testing.T) {
 	// Setup a handler with a fake repo that returns stats
 	repo := &store.Store{}
-	handler := NewHandler(repo, 50, nil, "internal-key", "signing-key", "stream-monitor-secrets", "internal-api-key", "webhook-signing-key")
+	handler := NewHandler(repo, 50, nil, "internal-key", "signing-key", "stream-monitor-secrets", "internal-api-key", "webhook-signing-key", 10*time.Minute)
 
 	router := setupTestRouter()
 	router.PUT("/internal/v1/monitors/:monitor_id/status", handler.UpdateMonitorStatus)
@@ -301,7 +303,7 @@ func TestHandlerStructure(t *testing.T) {
 	router := setupTestRouter()
 	repo := &store.Store{}
 
-	handler := NewHandler(repo, 50, nil, "test-key", "test-signing-key", "stream-monitor-secrets", "internal-api-key", "webhook-signing-key")
+	handler := NewHandler(repo, 50, nil, "test-key", "test-signing-key", "stream-monitor-secrets", "internal-api-key", "webhook-signing-key", 10*time.Minute)
 
 	// Test that handler can be used in a route
 	router.GET("/test", func(c *gin.Context) {
@@ -321,7 +323,7 @@ func TestHandlerStructure(t *testing.T) {
 
 // TestDeleteMonitorInvalidID tests that DeleteMonitor returns 404 for invalid monitor IDs.
 func TestDeleteMonitorInvalidID(t *testing.T) {
-	handler := NewHandler(&store.Store{}, 50, nil, "key", "sign", "secrets", "ak", "sk")
+	handler := NewHandler(&store.Store{}, 50, nil, "key", "sign", "secrets", "ak", "sk", 10*time.Minute)
 	router := setupTestRouter()
 	router.DELETE("/api/v1/monitors/:monitor_id", handler.DeleteMonitor)
 
@@ -344,5 +346,54 @@ func TestDeleteMonitorInvalidID(t *testing.T) {
 				t.Errorf("DELETE %s: got status %d, want %d", tt.monitorID, w.Code, tt.wantStatus)
 			}
 		})
+	}
+}
+
+func TestShouldDeferPodCreation(t *testing.T) {
+	now := time.Now()
+	lead := 10 * time.Minute
+	at := func(d time.Duration) *time.Time { v := now.Add(d); return &v }
+
+	tests := []struct {
+		name  string
+		start *time.Time
+		want  bool
+	}{
+		{"no start time", nil, false},
+		{"far future", at(time.Hour), true},
+		{"just beyond lead", at(lead + time.Second), true},
+		{"exactly at lead", at(lead), false},
+		{"inside lead window", at(5 * time.Minute), false},
+		{"already past", at(-time.Minute), false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := model.DefaultMonitorConfig()
+			cfg.ScheduledStartTime = tt.start
+			if got := shouldDeferPodCreation(cfg, now, lead); got != tt.want {
+				t.Errorf("got %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestApplyConfigOverridesNormalizesScheduleTimes(t *testing.T) {
+	s := time.Date(2026, 1, 1, 18, 0, 0, 100_000_000, time.UTC)
+	e := time.Date(2026, 1, 1, 18, 0, 0, 900_000_000, time.UTC)
+	got := applyConfigOverrides(model.DefaultMonitorConfig(), &MonitorConfigRequest{ScheduledStartTime: &s, ScheduledEndTime: &e})
+	if got.ScheduledStartTime.Nanosecond() != 0 || got.ScheduledEndTime.Nanosecond() != 0 {
+		t.Error("schedule times must be truncated to whole seconds")
+	}
+	if got.Validate() == nil {
+		t.Error("same-second start/end must fail validation (end not after start)")
+	}
+}
+
+func TestListMonitorsAcceptsScheduledFilter(t *testing.T) {
+	if !listableMonitorStatuses[model.StatusScheduled] {
+		t.Error("list filter must accept scheduled")
+	}
+	if validMonitorStatuses[model.StatusScheduled] {
+		t.Error("workers must not be able to report scheduled")
 	}
 }
