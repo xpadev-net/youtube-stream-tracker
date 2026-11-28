@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -9,7 +10,12 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	dynamicfake "k8s.io/client-go/dynamic/fake"
+
 	"github.com/xpadev-net/youtube-stream-tracker/internal/ids"
+	"github.com/xpadev-net/youtube-stream-tracker/internal/k8s/apis/streamtracker/v1alpha1"
 	"github.com/xpadev-net/youtube-stream-tracker/internal/k8s/store"
 	"github.com/xpadev-net/youtube-stream-tracker/internal/model"
 )
@@ -395,5 +401,147 @@ func TestListMonitorsAcceptsScheduledFilter(t *testing.T) {
 	}
 	if validMonitorStatuses[model.StatusScheduled] {
 		t.Error("workers must not be able to report scheduled")
+	}
+}
+
+func TestNormalizeYouTubeWatchURL(t *testing.T) {
+	const canonical = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+	valid := []string{
+		"https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+		"http://youtube.com/watch?v=dQw4w9WgXcQ",
+		"https://www.youtube.com/watch?v=dQw4w9WgXcQ&foo=1",
+		"https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=30s&list=abc",
+		"https://www.youtube.com/watch?v=dQw4w9WgXcQ#frag",
+	}
+	for _, u := range valid {
+		got, ok := normalizeYouTubeWatchURL(u)
+		if !ok || got != canonical {
+			t.Errorf("normalize(%q) = %q, %v; want %q, true", u, got, ok, canonical)
+		}
+	}
+	invalid := []string{
+		"https://www.youtube.com/watch?v=dQw4w9WgXcQextra", // 12+ ID chars
+		"https://www.youtube.com/watch?v=dQw4w9WgXc",       // 10 chars
+		"https://www.youtube.com/watch?v=dQw4w9WgXcQ/x",
+		"https://www.youtube.com/watch?foo=1&v=dQw4w9WgXcQ",
+		"https://evil.com/?u=https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+		"https://www.youtube.com.evil.com/watch?v=dQw4w9WgXcQ",
+	}
+	for _, u := range invalid {
+		if got, ok := normalizeYouTubeWatchURL(u); ok {
+			t.Errorf("normalize(%q) = %q, want invalid", u, got)
+		}
+	}
+}
+
+func newAPITestStore(t *testing.T) *store.Store {
+	t.Helper()
+	dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(),
+		map[schema.GroupVersionResource]string{v1alpha1.GVR: "StreamMonitorList"})
+	s := store.NewStore(dyn, "default")
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	go s.Run(ctx)
+	syncCtx, syncCancel := context.WithTimeout(ctx, 5*time.Second)
+	defer syncCancel()
+	if !s.WaitForCacheSync(syncCtx) {
+		t.Fatal("timed out waiting for cache sync")
+	}
+	return s
+}
+
+func doJSON(router *gin.Engine, method, path, body string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(method, path, strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+	return w
+}
+
+func TestRequestBodyTooLarge(t *testing.T) {
+	h := NewHandler(&store.Store{}, 50, nil, "key", "sign", "secrets", "ak", "sk", 10*time.Minute)
+	router := setupTestRouter()
+	router.POST("/api/v1/monitors", h.CreateMonitor)
+	router.PATCH("/api/v1/monitors/:monitor_id", h.PatchMonitor)
+	router.PUT("/internal/v1/monitors/:monitor_id/status", h.UpdateMonitorStatus)
+	router.POST("/internal/v1/monitors/:monitor_id/terminate", h.TerminateMonitor)
+
+	big := `{"stream_url":"https://www.youtube.com/watch?v=dQw4w9WgXcQ","callback_url":"https://example.com","metadata":{"x":"` +
+		strings.Repeat("a", maxRequestBodyBytes) + `"}}`
+	id := ids.NewMonitorID()
+	for _, tc := range []struct{ method, path string }{
+		{"POST", "/api/v1/monitors"},
+		{"PATCH", "/api/v1/monitors/" + id},
+		{"PUT", "/internal/v1/monitors/" + id + "/status"},
+		{"POST", "/internal/v1/monitors/" + id + "/terminate"},
+	} {
+		w := doJSON(router, tc.method, tc.path, big)
+		if w.Code != http.StatusRequestEntityTooLarge {
+			t.Errorf("%s %s: status %d, want 413 (%s)", tc.method, tc.path, w.Code, w.Body.String())
+		}
+	}
+}
+
+func TestCreateMonitorMetadataTooLarge(t *testing.T) {
+	h := NewHandler(&store.Store{}, 50, nil, "key", "sign", "secrets", "ak", "sk", 10*time.Minute)
+	router := setupTestRouter()
+	router.POST("/api/v1/monitors", h.CreateMonitor)
+
+	body := `{"stream_url":"https://www.youtube.com/watch?v=dQw4w9WgXcQ","callback_url":"https://example.com/cb","metadata":{"x":"` +
+		strings.Repeat("a", maxMetadataBytes) + `"}}`
+	w := doJSON(router, "POST", "/api/v1/monitors", body)
+	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "metadata") {
+		t.Errorf("status %d body %s, want 400 mentioning metadata", w.Code, w.Body.String())
+	}
+}
+
+func TestListMonitorsInvalidLimit(t *testing.T) {
+	h := NewHandler(newAPITestStore(t), 50, nil, "key", "sign", "secrets", "ak", "sk", 10*time.Minute)
+	router := setupTestRouter()
+	router.GET("/api/v1/monitors", h.ListMonitors)
+
+	for _, q := range []string{"abc", "0", "-1", "101", "1.5"} {
+		w := doJSON(router, "GET", "/api/v1/monitors?limit="+q, "")
+		if w.Code != http.StatusBadRequest {
+			t.Errorf("limit=%s: status %d, want 400", q, w.Code)
+		}
+	}
+	for _, q := range []string{"1", "100"} {
+		w := doJSON(router, "GET", "/api/v1/monitors?limit="+q, "")
+		if w.Code != http.StatusOK {
+			t.Errorf("limit=%s: status %d, want 200 (%s)", q, w.Code, w.Body.String())
+		}
+	}
+}
+
+func TestPatchMonitorOnlyScheduled(t *testing.T) {
+	repo := newAPITestStore(t)
+	h := NewHandler(repo, 50, nil, "key", "sign", "secrets", "ak", "sk", 10*time.Minute)
+	router := setupTestRouter()
+	router.PATCH("/api/v1/monitors/:monitor_id", h.PatchMonitor)
+	ctx := context.Background()
+
+	create := func(videoID string, phase model.MonitorStatus) string {
+		id := ids.NewMonitorID()
+		cfg := model.DefaultMonitorConfig()
+		if _, err := repo.Create(ctx, store.CreateMonitorParams{
+			ID: id, StreamURL: "https://www.youtube.com/watch?v=" + videoID,
+			CallbackURL: "https://example.com/cb", Config: cfg, InitialPhase: phase,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	body := `{"config":{"check_interval_sec":30}}`
+
+	scheduled := create("sched000001", model.StatusScheduled)
+	if w := doJSON(router, "PATCH", "/api/v1/monitors/"+scheduled, body); w.Code != http.StatusOK {
+		t.Errorf("scheduled: status %d, want 200 (%s)", w.Code, w.Body.String())
+	}
+
+	running := create("run00000001", model.StatusInitializing)
+	w := doJSON(router, "PATCH", "/api/v1/monitors/"+running, body)
+	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "MONITOR_NOT_PATCHABLE") {
+		t.Errorf("initializing: status %d body %s, want 409 MONITOR_NOT_PATCHABLE", w.Code, w.Body.String())
 	}
 }

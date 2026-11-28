@@ -8,7 +8,6 @@ import (
 	"net/url"
 	"regexp"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -23,7 +22,38 @@ import (
 	"github.com/xpadev-net/youtube-stream-tracker/internal/validation"
 )
 
-var youtubeWatchURLRegex = regexp.MustCompile(`^https?://(www\.)?youtube\.com/watch\?v=[a-zA-Z0-9_-]{11}`)
+// youtubeWatchURLRegex matches a watch URL whose first query parameter is a
+// well-formed 11-char video ID. It is anchored: the ID must be followed by the
+// end, another query parameter (&...) or a fragment (#...), never more ID
+// characters. The captured ID is what the URL is normalized to.
+var youtubeWatchURLRegex = regexp.MustCompile(`^https?://(?:www\.)?youtube\.com/watch\?v=([a-zA-Z0-9_-]{11})(?:[&#].*)?$`)
+
+const (
+	// maxRequestBodyBytes caps JSON request bodies on every endpoint.
+	maxRequestBodyBytes = 64 << 10
+	// maxMetadataBytes caps the marshaled size of `metadata`, which is copied
+	// into the StreamMonitor CR (etcd object limit) and the worker Pod env.
+	maxMetadataBytes = 8 << 10
+	// maxListLimit is the largest accepted `limit` for GET /monitors.
+	maxListLimit = 100
+)
+
+// bindJSON reads the request body (capped at maxRequestBodyBytes) into obj. On
+// failure it writes the error response and returns false.
+func bindJSON(c *gin.Context, obj interface{}) bool {
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxRequestBodyBytes)
+	if err := c.ShouldBindJSON(obj); err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			httpapi.RespondError(c, http.StatusRequestEntityTooLarge, httpapi.ErrCodePayloadTooLarge,
+				fmt.Sprintf("Request body must not exceed %d bytes", maxRequestBodyBytes))
+			return false
+		}
+		httpapi.RespondValidationError(c, "Invalid request body: "+err.Error())
+		return false
+	}
+	return true
+}
 
 var validMonitorStatuses = map[model.MonitorStatus]bool{
 	model.StatusInitializing: true,
@@ -118,16 +148,33 @@ type CreateMonitorResponse struct {
 // CreateMonitor handles POST /api/v1/monitors
 func (h *Handler) CreateMonitor(c *gin.Context) {
 	var req CreateMonitorRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
-		httpapi.RespondValidationError(c, "Invalid request body: "+err.Error())
+	if !bindJSON(c, &req) {
 		return
 	}
 
 	// Validate stream URL
-	if !isValidYouTubeWatchURL(req.StreamURL) {
+	streamURL, ok := normalizeYouTubeWatchURL(req.StreamURL)
+	if !ok {
 		httpapi.RespondError(c, http.StatusBadRequest, httpapi.ErrCodeInvalidURL,
 			"The provided stream URL is not a valid YouTube watch URL")
 		return
+	}
+	req.StreamURL = streamURL
+
+	// Build metadata
+	var metadata json.RawMessage
+	if req.Metadata != nil {
+		var err error
+		metadata, err = json.Marshal(req.Metadata)
+		if err != nil {
+			httpapi.RespondValidationError(c, "Invalid metadata")
+			return
+		}
+		if len(metadata) > maxMetadataBytes {
+			httpapi.RespondValidationError(c,
+				fmt.Sprintf("metadata must not exceed %d bytes when serialized", maxMetadataBytes))
+			return
+		}
 	}
 
 	// Validate callback URL
@@ -158,12 +205,6 @@ func (h *Handler) CreateMonitor(c *gin.Context) {
 	if err := config.Validate(); err != nil {
 		httpapi.RespondError(c, http.StatusBadRequest, httpapi.ErrCodeInvalidConfig, err.Error())
 		return
-	}
-
-	// Build metadata
-	var metadata json.RawMessage
-	if req.Metadata != nil {
-		metadata, _ = json.Marshal(req.Metadata)
 	}
 
 	// A far-future scheduled_start_time makes this a reservation: no Pod is
@@ -390,9 +431,13 @@ func (h *Handler) ListMonitors(c *gin.Context) {
 	}
 
 	if limitStr := c.Query("limit"); limitStr != "" {
-		if limit, err := strconv.Atoi(limitStr); err == nil {
-			params.Limit = limit
+		limit, err := strconv.Atoi(limitStr)
+		if err != nil || limit < 1 || limit > maxListLimit {
+			httpapi.RespondValidationError(c,
+				fmt.Sprintf("Invalid limit value (must be an integer between 1 and %d)", maxListLimit))
+			return
 		}
+		params.Limit = limit
 	}
 
 	if offsetStr := c.Query("offset"); offsetStr != "" {
@@ -465,8 +510,7 @@ func (h *Handler) UpdateMonitorStatus(c *gin.Context) {
 	}
 
 	var req UpdateStatusRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
-		httpapi.RespondValidationError(c, "Invalid request body: "+err.Error())
+	if !bindJSON(c, &req) {
 		return
 	}
 
@@ -581,8 +625,7 @@ func (h *Handler) TerminateMonitor(c *gin.Context) {
 	}
 
 	var req TerminateMonitorRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
-		httpapi.RespondValidationError(c, "Invalid request body: "+err.Error())
+	if !bindJSON(c, &req) {
 		return
 	}
 
@@ -646,8 +689,7 @@ func (h *Handler) PatchMonitor(c *gin.Context) {
 	}
 
 	var req PatchMonitorRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
-		httpapi.RespondValidationError(c, "Invalid request body: "+err.Error())
+	if !bindJSON(c, &req) {
 		return
 	}
 
@@ -703,6 +745,11 @@ func (h *Handler) PatchMonitor(c *gin.Context) {
 		if errors.Is(err, store.ErrMonitorNotActive) {
 			httpapi.RespondConflict(c, httpapi.ErrCodeMonitorNotActive,
 				"Monitor is not in an active state and cannot be updated")
+			return
+		}
+		if errors.Is(err, store.ErrMonitorNotPatchable) {
+			httpapi.RespondConflict(c, httpapi.ErrCodeMonitorNotPatchable,
+				"Only scheduled monitors can be patched; this monitor already has a running worker")
 			return
 		}
 		if errors.Is(err, store.ErrInvalidSchedule) {
@@ -763,28 +810,19 @@ func applyConfigOverrides(base model.MonitorConfig, overrides *MonitorConfigRequ
 	return base
 }
 
+// normalizeYouTubeWatchURL validates urlStr and returns the canonical
+// `https://www.youtube.com/watch?v=<ID>` form, so that the same video always
+// yields the same stored URL (and thus the same duplicate-detection hash)
+// regardless of scheme, www prefix or extra query parameters.
+func normalizeYouTubeWatchURL(urlStr string) (string, bool) {
+	m := youtubeWatchURLRegex.FindStringSubmatch(urlStr)
+	if m == nil {
+		return "", false
+	}
+	return "https://www.youtube.com/watch?v=" + m[1], true
+}
+
 func isValidYouTubeWatchURL(urlStr string) bool {
-	if !youtubeWatchURLRegex.MatchString(urlStr) {
-		return false
-	}
-
-	// Parse URL to ensure it's well-formed
-	parsed, err := url.Parse(urlStr)
-	if err != nil {
-		return false
-	}
-
-	// Check host
-	host := strings.ToLower(parsed.Host)
-	if host != "youtube.com" && host != "www.youtube.com" {
-		return false
-	}
-
-	// Check for v parameter
-	videoID := parsed.Query().Get("v")
-	if len(videoID) != 11 {
-		return false
-	}
-
-	return true
+	_, ok := normalizeYouTubeWatchURL(urlStr)
+	return ok
 }

@@ -43,7 +43,7 @@ API（外部）
     }
     ```
   - 予約（スケジュール）監視: `config.scheduled_start_time`（予定開始時刻、RFC3339）が `SCHEDULE_LEAD_TIME`（既定 10 分）より先の場合、Worker Pod は作成されず `status: "scheduled"` で受け付けます。開始時刻の `SCHEDULE_LEAD_TIME` 前になると Gateway が自動的に Pod を作成して `initializing` へ遷移します（追加の API 呼び出しは不要）。開始時刻がリード時間以内なら従来どおり即時に Pod を作成します。
-  - `config.scheduled_end_time`（予定終了時刻、RFC3339、任意）: 配信が一度も開始されないまま `scheduled_end_time` ＋ 許容時間（`GATEWAY_RECONCILE_TIMEOUT`、なければ `RECONCILE_TIMEOUT`、既定 30 秒）を過ぎた予約は、Gateway が次回の定期再整合（`RECONCILE_INTERVAL`）で自動的に `stopped` にし、Pod を削除して `monitor.error`（`reason: "reservation_abandoned"`）の Webhook を送信します。配信が既に `monitoring` の監視は `scheduled_end_time` では停止されません（配信終了は従来どおり Worker が検知します）。`scheduled_end_time` は `PATCH` で延長できます。
+  - `config.scheduled_end_time`（予定終了時刻、RFC3339、任意）: 配信が一度も開始されないまま `scheduled_end_time` ＋ 許容時間（`GATEWAY_RECONCILE_TIMEOUT`、なければ `RECONCILE_TIMEOUT`、既定 30 秒）を過ぎた予約は、Gateway が次回の定期再整合（`RECONCILE_INTERVAL`）で自動的に `stopped` にし、Pod を削除して `monitor.error`（`reason: "reservation_abandoned"`）の Webhook を送信します。配信が既に `monitoring` の監視は `scheduled_end_time` では停止されません（配信終了は従来どおり Worker が検知します）。`PATCH`（`callback_url`/`config`）は `scheduled`（予約中）の監視のみ可能で、稼働中の監視には 409 `MONITOR_NOT_PATCHABLE` を返します（Worker の設定は Pod 作成時に固定されるため）。
 - GET `/api/v1/monitors` - モニタ一覧
 - GET `/api/v1/monitors/:monitor_id` - 単一取得
 - DELETE `/api/v1/monitors/:monitor_id` - 停止

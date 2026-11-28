@@ -41,6 +41,11 @@ var (
 	ErrMonitorNotFound  = errors.New("monitor not found")
 	ErrDuplicateMonitor = errors.New("duplicate monitor for stream URL")
 	ErrMonitorNotActive = errors.New("monitor is not in an active state")
+	// ErrMonitorNotPatchable means the monitor is active but already has a
+	// worker Pod whose env (WEBHOOK_URL/CONFIG_JSON) was fixed at creation, so
+	// a spec change would silently not take effect. Only "scheduled"
+	// reservations (no Pod yet) can be patched.
+	ErrMonitorNotPatchable = errors.New("monitor already has a running worker and cannot be patched")
 	// ErrInvalidSchedule means the live spec would end up with
 	// scheduledEndTime not after scheduledStartTime.
 	ErrInvalidSchedule = errors.New("scheduled_end_time must be after scheduled_start_time")
@@ -837,9 +842,11 @@ type UpdateMonitorParams struct {
 	Config      *model.MonitorConfig
 }
 
-// UpdateMonitor updates an active monitor's spec.callbackURL and/or spec
+// UpdateMonitor updates a scheduled reservation's spec.callbackURL and/or spec
 // config fields. Returns ErrMonitorNotFound if the monitor doesn't exist,
-// or ErrMonitorNotActive if it exists but isn't in an active state. Retries
+// ErrMonitorNotActive if it isn't in an active state, or ErrMonitorNotPatchable
+// if it is active but past "scheduled" (its worker Pod's env is fixed, so the
+// change would never reach the worker). Retries
 // on a conflicting concurrent write (see UpdateStatus's comment), re-reading
 // the live object — and re-checking it is still active — on every attempt.
 func (s *Store) UpdateMonitor(ctx context.Context, id string, p UpdateMonitorParams) (*model.Monitor, error) {
@@ -856,6 +863,9 @@ func (s *Store) UpdateMonitor(ctx context.Context, id string, p UpdateMonitorPar
 		}
 		if !found || !model.MonitorStatus(phase).IsActive() {
 			return ErrMonitorNotActive
+		}
+		if model.MonitorStatus(phase) != model.StatusScheduled {
+			return ErrMonitorNotPatchable
 		}
 
 		if p.CallbackURL != nil {
@@ -918,8 +928,8 @@ func (s *Store) UpdateMonitor(ctx context.Context, id string, p UpdateMonitorPar
 		return nil
 	})
 	if err != nil {
-		if errors.Is(err, ErrMonitorNotActive) {
-			return nil, ErrMonitorNotActive
+		if errors.Is(err, ErrMonitorNotActive) || errors.Is(err, ErrMonitorNotPatchable) {
+			return nil, err
 		}
 		if errors.Is(err, ErrInvalidSchedule) {
 			return nil, ErrInvalidSchedule

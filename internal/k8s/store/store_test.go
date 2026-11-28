@@ -530,3 +530,20 @@ func TestUpdateStatusIfOlderThanUsesLiveTimestamp(t *testing.T) {
 		t.Fatalf("no min age: ok=%v err=%v, want applied", ok, err)
 	}
 }
+
+func TestUpdateMonitorRejectsNonScheduled(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	if _, err := s.Create(ctx, CreateMonitorParams{
+		ID: "mon-run", StreamURL: "https://www.youtube.com/watch?v=run",
+		CallbackURL: "https://example.com/cb", Config: model.DefaultMonitorConfig(),
+		InitialPhase: model.StatusInitializing,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	cb := "https://example.com/other"
+	_, err := s.UpdateMonitor(ctx, "mon-run", UpdateMonitorParams{CallbackURL: &cb})
+	if !errors.Is(err, ErrMonitorNotPatchable) {
+		t.Fatalf("err = %v, want ErrMonitorNotPatchable", err)
+	}
+}

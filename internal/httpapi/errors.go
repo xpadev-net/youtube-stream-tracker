@@ -11,18 +11,20 @@ type ErrorCode string
 
 const (
 	// Client errors
-	ErrCodeBadRequest        ErrorCode = "BAD_REQUEST"
-	ErrCodeUnauthorized      ErrorCode = "UNAUTHORIZED"
-	ErrCodeForbidden         ErrorCode = "FORBIDDEN"
-	ErrCodeNotFound          ErrorCode = "NOT_FOUND"
-	ErrCodeDuplicateMonitor  ErrorCode = "DUPLICATE_MONITOR"
-	ErrCodeMaxMonitors       ErrorCode = "MAX_MONITORS_EXCEEDED"
-	ErrCodeValidation        ErrorCode = "VALIDATION_ERROR"
-	ErrCodeInvalidURL        ErrorCode = "INVALID_URL"
-	ErrCodeInvalidConfig     ErrorCode = "INVALID_CONFIG"
-	ErrCodeRateLimitExceeded  ErrorCode = "RATE_LIMIT_EXCEEDED"
-	ErrCodeMonitorNotActive  ErrorCode = "MONITOR_NOT_ACTIVE"
-	ErrCodePhaseRejected     ErrorCode = "PHASE_REJECTED"
+	ErrCodeBadRequest          ErrorCode = "BAD_REQUEST"
+	ErrCodeUnauthorized        ErrorCode = "UNAUTHORIZED"
+	ErrCodeForbidden           ErrorCode = "FORBIDDEN"
+	ErrCodeNotFound            ErrorCode = "NOT_FOUND"
+	ErrCodeDuplicateMonitor    ErrorCode = "DUPLICATE_MONITOR"
+	ErrCodeMaxMonitors         ErrorCode = "MAX_MONITORS_EXCEEDED"
+	ErrCodeValidation          ErrorCode = "VALIDATION_ERROR"
+	ErrCodeInvalidURL          ErrorCode = "INVALID_URL"
+	ErrCodeInvalidConfig       ErrorCode = "INVALID_CONFIG"
+	ErrCodeRateLimitExceeded   ErrorCode = "RATE_LIMIT_EXCEEDED"
+	ErrCodeMonitorNotActive    ErrorCode = "MONITOR_NOT_ACTIVE"
+	ErrCodePhaseRejected       ErrorCode = "PHASE_REJECTED"
+	ErrCodeMonitorNotPatchable ErrorCode = "MONITOR_NOT_PATCHABLE"
+	ErrCodePayloadTooLarge     ErrorCode = "PAYLOAD_TOO_LARGE"
 
 	// Server errors
 	ErrCodeInternal   ErrorCode = "INTERNAL_ERROR"

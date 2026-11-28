@@ -105,11 +105,21 @@ POST /api/v1/monitors
 | `config.scheduled_start_time`      | string | -    | null       | 予定開始時刻（ISO 8601形式）                           |
 | `config.scheduled_end_time`        | string | -    | null       | 予定終了時刻（ISO 8601形式）。配信が開始されないまま超過した予約を自動停止する期限（`monitoring` 中の監視は停止しない） |
 | `config.start_delay_tolerance_sec` | int    | -    | 300        | 開始遅延許容時間（秒）                                 |
-| `metadata`                         | object | -    | {}         | コールバック時に含める任意のメタデータ                 |
+| `metadata`                         | object | -    | {}         | コールバック時に含める任意のメタデータ（JSON シリアライズ後 8KiB まで。超過は 400） |
 
 #### 重複チェック
 
 同一の `stream_url` で既にアクティブな監視が存在する場合、HTTP 409 (Conflict) を返却する。
+
+`stream_url` は動画 ID を抽出して `https://www.youtube.com/watch?v=<ID>` に正規化して保存・比較する（`http`/`www` の有無や `&t=30s` 等の追加クエリ・フラグメントがあっても同一動画は重複扱い）。
+
+#### リクエストサイズ上限
+
+すべての JSON リクエストボディは 64KiB まで。超過した場合は HTTP 413 (`PAYLOAD_TOO_LARGE`)。
+
+#### PATCH の対象
+
+`PATCH /api/v1/monitors/:monitor_id` は `scheduled`（予約中・Pod 未作成）の監視のみ変更できる。稼働中（`initializing`/`waiting`/`monitoring`）の Worker は作成時の設定を環境変数で固定して持つため、変更は反映されない。そのため HTTP 409 (`MONITOR_NOT_PATCHABLE`) を返す。終了済みは 409 (`MONITOR_NOT_ACTIVE`)。
 
 #### レスポンス
 
@@ -191,7 +201,7 @@ GET /api/v1/monitors
 | パラメータ | 型     | 説明                                                                                        |
 | ---------- | ------ | ------------------------------------------------------------------------------------------- |
 | `status`   | string | フィルタ: `initializing`, `waiting`, `monitoring`, `completed`, `stopped`, `error` |
-| `limit`    | int    | 取得件数上限（デフォルト: 50）                                                              |
+| `limit`    | int    | 取得件数上限（1〜100、デフォルト: 50。範囲外・数値以外は 400）                              |
 | `offset`   | int    | オフセット                                                                                  |
 
 #### レスポンス
@@ -236,6 +246,8 @@ GET /api/v1/monitors
 | `UNAUTHORIZED`          | 401            | API認証エラー                |
 | `MONITOR_NOT_FOUND`     | 404            | 指定された監視IDが存在しない |
 | `DUPLICATE_MONITOR`     | 409            | 同一URLの監視が既に存在      |
+| `MONITOR_NOT_PATCHABLE` | 409            | 稼働中の監視は PATCH できない（`scheduled` のみ可） |
+| `PAYLOAD_TOO_LARGE`     | 413            | リクエストボディが 64KiB 超過 |
 | `RATE_LIMIT_EXCEEDED`   | 429            | レート制限超過               |
 | `MAX_MONITORS_EXCEEDED` | 429            | 最大同時監視数超過           |
 | `INTERNAL_ERROR`        | 500            | サーバー内部エラー           |
