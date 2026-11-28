@@ -102,3 +102,20 @@ func TestValidateOutboundURL(t *testing.T) {
 		})
 	}
 }
+
+func TestPrivateOutboundForcedOverride(t *testing.T) {
+	const privateURL = "http://10.1.2.3:8080/hook"
+	t.Setenv(AllowPrivateOutboundEnv, "")
+	if err := ValidateOutboundURL(context.Background(), privateURL, false); err == nil {
+		t.Fatal("private ip must be rejected by default")
+	}
+	// Only the exact value "true" enables the override.
+	t.Setenv(AllowPrivateOutboundEnv, "1")
+	if err := ValidateOutboundURL(context.Background(), privateURL, false); err == nil {
+		t.Fatal("override must require the value \"true\"")
+	}
+	t.Setenv(AllowPrivateOutboundEnv, "true")
+	if err := ValidateOutboundURL(context.Background(), privateURL, false); err != nil {
+		t.Fatalf("override should allow private ip: %v", err)
+	}
+}

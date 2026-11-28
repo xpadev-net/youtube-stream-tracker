@@ -1,0 +1,49 @@
+# In-cluster fixture for the HLS e2e: a fake live HLS origin + webhook receiver.
+# Applied by test/e2e/hls.sh after the fixture_server.py ConfigMap exists.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: e2e-fixture
+  labels:
+    app: e2e-fixture
+spec:
+  automountServiceAccountToken: false
+  containers:
+    - name: fixture
+      image: stream-monitor-worker:e2e # has ffmpeg + python3
+      imagePullPolicy: IfNotPresent
+      command: ["python3", "-u", "/fixture/fixture_server.py"]
+      env:
+        - name: WEBHOOK_SIGNING_KEY
+          value: e2e-signing-key-0123456789
+        - name: FIXTURE_DIR
+          value: /tmp/fixture
+      ports:
+        - containerPort: 8080
+      readinessProbe:
+        httpGet:
+          path: /healthz
+          port: 8080
+        periodSeconds: 2
+      volumeMounts:
+        - name: script
+          mountPath: /fixture
+        - name: tmp
+          mountPath: /tmp
+  volumes:
+    - name: script
+      configMap:
+        name: e2e-fixture-script
+    - name: tmp
+      emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: e2e-fixture
+spec:
+  selector:
+    app: e2e-fixture
+  ports:
+    - port: 8080
+      targetPort: 8080

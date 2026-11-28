@@ -19,6 +19,7 @@ import (
 	"github.com/xpadev-net/youtube-stream-tracker/internal/k8s"
 	"github.com/xpadev-net/youtube-stream-tracker/internal/k8s/store"
 	"github.com/xpadev-net/youtube-stream-tracker/internal/log"
+	"github.com/xpadev-net/youtube-stream-tracker/internal/validation"
 	"github.com/xpadev-net/youtube-stream-tracker/internal/webhook"
 )
 
@@ -31,6 +32,9 @@ func main() {
 	defer log.Sync()
 
 	log.Info("starting API Gateway")
+	if validation.PrivateOutboundForced() {
+		log.Warn("private outbound address checks are DISABLED (" + validation.AllowPrivateOutboundEnv + "); never use this in production")
+	}
 
 	// Load configuration
 	cfg, err := config.LoadGatewayConfig()

@@ -19,6 +19,9 @@ gateway:
   # the client IP is the TCP peer address. Set this when behind an ingress so
   # per-client rate limiting sees the real client IP, e.g. "10.0.0.0/8".
   trustedProxies: ""
+  # Extra environment variables for the gateway container (list of EnvVar).
+  # Used by the kind e2e suite; leave empty in production.
+  extraEnv: []
   # Workers receive a per-monitor token derived from the internal API key.
   # While true, the gateway also accepts the master internal key on the
   # internal API so workers started before the upgrade keep working. Set to
