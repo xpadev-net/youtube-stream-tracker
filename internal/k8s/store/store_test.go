@@ -353,6 +353,7 @@ func TestTransitionStatusReturnsLiveMonitor(t *testing.T) {
 	if m.Status != model.StatusInitializing || m.Config.ScheduledStartTime == nil || !m.Config.ScheduledStartTime.Equal(start) {
 		t.Errorf("returned monitor wrong: %+v", m)
 	}
+}
 
 func TestStopExpiredReservation(t *testing.T) {
 	s := newTestStore(t)
