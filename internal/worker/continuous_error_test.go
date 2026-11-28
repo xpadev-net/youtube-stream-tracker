@@ -223,6 +223,24 @@ func TestFailureTrackerPermanentWaitDoesNotAgeTransientWindow(t *testing.T) {
 	}
 }
 
+// Alternating permanent and transient errors must still hit a bounded budget.
+func TestFailureTrackerAlternatingErrorsAreBounded(t *testing.T) {
+	var f failureTracker
+	until := func(since time.Time) time.Time { return since.Add(30 * time.Millisecond) }
+	deadline := time.Now().Add(2 * time.Second)
+	for i := 0; time.Now().Before(deadline); i++ {
+		err := errors.New("network timeout")
+		if i%2 == 0 {
+			err = errPermanent
+		}
+		if _, ferr := f.record(err, time.Hour, time.Millisecond, time.Millisecond, until); ferr != nil {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("alternating errors never gave up")
+}
+
 // Once start + tolerance has passed, a still-private stream ends in error.
 func TestWaitingModeReservedPrivateErrorsAfterTolerance(t *testing.T) {
 	yt := &scriptedYtDlp{liveErrs: []error{errPermanent}}

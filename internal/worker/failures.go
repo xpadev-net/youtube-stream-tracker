@@ -42,8 +42,11 @@ const (
 type failureTracker struct {
 	count          int
 	invalidURL     int
-	transientSince time.Time // start of the current run of non-permanent failures
-	permanentSince time.Time
+	since          time.Time     // first failure since the last success
+	last           time.Time     // previous failure
+	lastPermanent  bool          // previous failure was permanent-looking
+	exempt         time.Duration // time spent waiting on permanent-looking errors
+	permanentSince time.Time     // first permanent-looking error since the last success
 }
 
 func (f *failureTracker) reset() { *f = failureTracker{} }
@@ -53,11 +56,16 @@ func (f *failureTracker) reset() { *f = failureTracker{} }
 //
 // Invalid-URL errors give up after invalidURLFailureThreshold consecutive hits.
 // Other permanent errors (private/unavailable) give up only once permanentUntil
-// (given the time of the first consecutive permanent error) has passed; they
+// (given the time of the first permanent error since the last success) has passed; they
 // are exempt from the generic failure window so reserved monitors survive
 // until their scheduled start.
 func (f *failureTracker) record(err error, window, base, maxWait time.Duration, permanentUntil func(since time.Time) time.Time) (time.Duration, error) {
 	now := time.Now()
+	if f.count == 0 {
+		f.since = now
+	} else if f.lastPermanent {
+		f.exempt += now.Sub(f.last)
+	}
 	f.count++
 	permanent := ytdlp.IsPermanentError(err)
 	if ytdlp.IsInvalidURLError(err) {
@@ -68,24 +76,21 @@ func (f *failureTracker) record(err error, window, base, maxWait time.Duration, 
 	} else {
 		f.invalidURL = 0
 	}
+	f.last, f.lastPermanent = now, permanent
 	if permanent {
-		// The exempt private/unavailable wait must not age the generic window.
-		f.transientSince = time.Time{}
+		// permanentSince is kept across interleaved transient errors so the
+		// permanent budget stays bounded.
 		if f.permanentSince.IsZero() {
 			f.permanentSince = now
 		}
 		if !now.Before(permanentUntil(f.permanentSince)) {
 			return 0, fmt.Errorf("stream is unavailable: %w", err)
 		}
-	} else {
-		f.permanentSince = time.Time{}
-		if f.transientSince.IsZero() {
-			f.transientSince = now
-		}
-	}
-	if !permanent && time.Since(f.transientSince) >= window {
+	} else if elapsed := now.Sub(f.since) - f.exempt; elapsed >= window {
+		// The allowed private/unavailable wait does not count toward the
+		// generic window.
 		return 0, fmt.Errorf("giving up after %d consecutive failures over %s: %w",
-			f.count, time.Since(f.transientSince).Round(time.Second), err)
+			f.count, elapsed.Round(time.Second), err)
 	}
 	wait := base
 	for i := 1; i < f.count && wait < maxWait; i++ {
