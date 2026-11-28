@@ -21,7 +21,14 @@ const (
 	defaultWebhookRetryMax    = 5 * time.Minute
 	defaultWebhookRetryMaxAge = time.Hour
 	webhookOutboxCapacity     = 200
-	webhookDrainTimeout       = 20 * time.Second
+	// webhookDrainTimeout bounds the last flush at SIGTERM. It must fit in the
+	// Pod's terminationGracePeriodSeconds (60s) together with
+	// shutdownAnalysisGrace and the stopped report.
+	webhookDrainTimeout = 20 * time.Second
+	// defaultTerminalDrainTimeout is how long a worker that reached a terminal
+	// state (completed/error) keeps retrying queued events before giving up,
+	// so a receiver outage shorter than this still gets stream.ended.
+	defaultTerminalDrainTimeout = 10 * time.Minute
 )
 
 type outboxJob struct {
@@ -68,7 +75,7 @@ func (w *Worker) runOutbox(done chan struct{}) {
 		job := w.outbox[0]
 		w.outboxMu.Unlock()
 
-		ok := w.deliverFromOutbox(job)
+		ok, _ := w.deliverFromOutbox(job)
 
 		w.outboxMu.Lock()
 		w.outbox = w.outbox[1:]
@@ -81,7 +88,7 @@ func (w *Worker) runOutbox(done chan struct{}) {
 
 // deliverFromOutbox retries one event until it succeeds, is too old, or the
 // worker is flushing at shutdown.
-func (w *Worker) deliverFromOutbox(job *outboxJob) bool {
+func (w *Worker) deliverFromOutbox(job *outboxJob) (bool, bool) {
 	delay := w.webhookRetryBase
 	for attempt := 1; ; attempt++ {
 		flushing := false
@@ -89,7 +96,7 @@ func (w *Worker) deliverFromOutbox(job *outboxJob) bool {
 		select {
 		case <-w.outboxCtx.Done():
 			timer.Stop()
-			return false
+			return false, false
 		case <-w.outboxFlush:
 			timer.Stop()
 			flushing = true
@@ -101,7 +108,7 @@ func (w *Worker) deliverFromOutbox(job *outboxJob) bool {
 				zap.String("event_type", string(job.eventType)),
 				zap.Duration("age", time.Since(job.enqueued)),
 			)
-			return false
+			return false, false
 		}
 		result := w.webhookSender.Send(w.outboxCtx, w.cfg.WebhookURL, job.payload)
 		if result.Success {
@@ -109,7 +116,15 @@ func (w *Worker) deliverFromOutbox(job *outboxJob) bool {
 				zap.String("event_type", string(job.eventType)),
 				zap.Int("outbox_attempt", attempt),
 			)
-			return true
+			return true, false
+		}
+		if result.Permanent {
+			log.Error("webhook rejected with non-retryable status; dropping event so later events are not blocked",
+				zap.String("event_type", string(job.eventType)),
+				zap.Int("status_code", result.StatusCode),
+				zap.String("error", result.Error),
+			)
+			return false, true
 		}
 		if flushing || time.Since(job.enqueued) >= w.webhookRetryMaxAge {
 			log.Error("giving up on webhook delivery; monitoring continues",
@@ -118,7 +133,7 @@ func (w *Worker) deliverFromOutbox(job *outboxJob) bool {
 				zap.Duration("age", time.Since(job.enqueued)),
 				zap.String("error", result.Error),
 			)
-			return false
+			return false, false
 		}
 		log.Warn("webhook retry failed, will retry later",
 			zap.String("event_type", string(job.eventType)),
@@ -151,4 +166,32 @@ func (w *Worker) drainWebhooks(timeout time.Duration) {
 		w.outboxCancel()
 		<-done
 	}
+}
+
+// drainTerminal is called once the worker has reached a terminal state. It
+// keeps the process (and the monitor's phase) alive until every queued event
+// has been delivered or terminalDrainTimeout elapses, because once the
+// monitor is reported completed its Pod is reclaimed. A shutdown request cuts
+// the wait short and falls back to the bounded final flush.
+func (w *Worker) drainTerminal() {
+	w.outboxMu.Lock()
+	running := w.outboxRunning
+	done := w.outboxDone
+	w.outboxMu.Unlock()
+	if !running {
+		return
+	}
+	log.Info("waiting for queued webhooks before finishing",
+		zap.Duration("timeout", w.terminalDrainTimeout))
+	timer := time.NewTimer(w.terminalDrainTimeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return
+	case <-w.shutdownCh:
+		log.Warn("shutdown requested while draining webhooks")
+	case <-timer.C:
+		log.Error("gave up delivering queued webhooks before finishing")
+	}
+	w.drainWebhooks(webhookDrainTimeout)
 }

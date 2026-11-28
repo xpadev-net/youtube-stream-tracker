@@ -125,18 +125,20 @@ type Worker struct {
 	metadata json.RawMessage
 
 	// Webhook retry outbox (see outbox.go)
-	outboxMu           sync.Mutex
-	outbox             []*outboxJob
-	outboxRunning      bool
-	outboxDone         chan struct{}
-	outboxCtx          context.Context
-	outboxCancel       context.CancelFunc
-	outboxFlush        chan struct{}
-	flushOnce          sync.Once
-	webhookDropped     int
-	webhookRetryBase   time.Duration
-	webhookRetryMax    time.Duration
-	webhookRetryMaxAge time.Duration
+	outboxMu             sync.Mutex
+	outbox               []*outboxJob
+	outboxRunning        bool
+	outboxDone           chan struct{}
+	outboxCtx            context.Context
+	outboxCancel         context.CancelFunc
+	outboxFlush          chan struct{}
+	terminalDrainTimeout time.Duration
+	analysisGrace        time.Duration
+	flushOnce            sync.Once
+	webhookDropped       int
+	webhookRetryBase     time.Duration
+	webhookRetryMax      time.Duration
+	webhookRetryMaxAge   time.Duration
 
 	// Continuous-failure policy (see failures.go)
 	failureWindow    time.Duration // give up after this long without any success
@@ -176,27 +178,34 @@ func NewWorkerWithDeps(
 	}
 	outboxCtx, outboxCancel := context.WithCancel(context.Background())
 	return &Worker{
-		outboxCtx:          outboxCtx,
-		outboxCancel:       outboxCancel,
-		outboxFlush:        make(chan struct{}),
-		webhookRetryBase:   defaultWebhookRetryBase,
-		webhookRetryMax:    defaultWebhookRetryMax,
-		webhookRetryMaxAge: defaultWebhookRetryMaxAge,
-		failureWindow:      defaultFailureWindow,
-		failureBackoff:     defaultFailureBackoff,
-		failureBackoffMx:   defaultFailureBackoffMax,
-		permanentWindow:    defaultPermanentWindow,
-		cfg:                cfg,
-		ytdlpClient:        ytdlpClient,
-		manifestParser:     manifestParser,
-		analyzer:           analyzer,
-		webhookSender:      webhookSender,
-		callbackClient:     callbackClient,
-		state:              StateWaiting,
-		streamStatus:       model.StreamStatusUnknown,
-		shutdownCh:         make(chan struct{}),
+		outboxCtx:            outboxCtx,
+		outboxCancel:         outboxCancel,
+		outboxFlush:          make(chan struct{}),
+		webhookRetryBase:     defaultWebhookRetryBase,
+		webhookRetryMax:      defaultWebhookRetryMax,
+		webhookRetryMaxAge:   defaultWebhookRetryMaxAge,
+		terminalDrainTimeout: defaultTerminalDrainTimeout,
+		analysisGrace:        shutdownAnalysisGrace,
+		failureWindow:        defaultFailureWindow,
+		failureBackoff:       defaultFailureBackoff,
+		failureBackoffMx:     defaultFailureBackoffMax,
+		permanentWindow:      defaultPermanentWindow,
+		cfg:                  cfg,
+		ytdlpClient:          ytdlpClient,
+		manifestParser:       manifestParser,
+		analyzer:             analyzer,
+		webhookSender:        webhookSender,
+		callbackClient:       callbackClient,
+		state:                StateWaiting,
+		streamStatus:         model.StreamStatusUnknown,
+		shutdownCh:           make(chan struct{}),
 	}
 }
+
+// shutdownAnalysisGrace is how long an in-flight segment analysis may keep
+// running after SIGTERM. Shutdown budget within the 60s grace period:
+// analysis <=10s + stopped report <=5s + webhook flush <=20s.
+const shutdownAnalysisGrace = 10 * time.Second
 
 // Run starts the worker's main loop.
 func (w *Worker) Run(ctx context.Context) error {
@@ -255,8 +264,10 @@ func (w *Worker) Run(ctx context.Context) error {
 			}
 		case StateCompleted:
 			log.Info("monitoring completed")
+			w.drainTerminal()
 			return nil
 		case StateError:
+			w.drainTerminal()
 			return fmt.Errorf("worker in error state")
 		}
 	}
@@ -383,7 +394,15 @@ func (w *Worker) waitingMode(ctx context.Context) error {
 					"reason": info.LiveStatus,
 				})
 				w.setState(StateCompleted)
-				w.reportStatus(ctx, model.StatusCompleted, nil)
+				// Deliver stream.ended before reporting completed: the
+				// completed phase lets the Pod be reclaimed. While events
+				// are pending, leave the waiting phase so the gateway does
+				// not stop this monitor as an abandoned reservation.
+				if w.outboxPending() {
+					w.reportStatus(ctx, model.StatusMonitoring, &StatusUpdate{StreamStatus: string(model.StreamStatusEnded)})
+				}
+				w.drainTerminal()
+				w.reportFinalStatus(model.StatusCompleted)
 				return nil
 			}
 		}
@@ -492,12 +511,17 @@ func (w *Worker) monitoringMode(ctx context.Context) error {
 			return nil
 		}
 		if err := w.analyzeNewSegments(ctx); err != nil {
+			if w.isShutdownRequested() {
+				log.Warn("segment analysis interrupted by shutdown", zap.Error(err))
+				return nil
+			}
 			log.Warn("segment analysis failed", zap.Error(err))
 			if w.handleSegmentError(ctx, err) {
 				if w.getState() == StateError {
 					return w.takeFatalErr()
 				}
-				w.reportStatus(ctx, model.StatusCompleted, nil)
+				w.drainTerminal()
+				w.reportFinalStatus(model.StatusCompleted)
 				return nil
 			}
 		} else {
@@ -696,7 +720,23 @@ func (w *Worker) analyzeSegment(ctx context.Context, segment *manifest.Segment, 
 	}()
 
 	// Analyze segment; allow in-flight ffmpeg work to finish even if shutdown is requested.
-	analysisCtx := context.WithoutCancel(ctx)
+	// It is cancelled shutdownAnalysisGrace after shutdown is requested so
+	// that the worker still fits in the Pod's termination grace period.
+	analysisCtx, cancelAnalysis := context.WithCancel(context.WithoutCancel(ctx))
+	defer cancelAnalysis()
+	go func() {
+		select {
+		case <-w.shutdownCh:
+			t := time.NewTimer(w.analysisGrace)
+			defer t.Stop()
+			select {
+			case <-t.C:
+				cancelAnalysis()
+			case <-analysisCtx.Done():
+			}
+		case <-analysisCtx.Done():
+		}
+	}()
 	result, err := w.analyzer.AnalyzeSegment(analysisCtx, segmentPath)
 	if err != nil {
 		return fmt.Errorf("analyze segment: %w", err)
@@ -938,9 +978,10 @@ func (w *Worker) sendWebhook(ctx context.Context, eventType webhook.EventType, d
 
 	job := &outboxJob{eventType: eventType, payload: payload, enqueued: payload.Timestamp}
 
-	// Earlier events are still being retried: queue behind them so that the
-	// receiver sees events in order.
-	if w.outboxPending() {
+	// Earlier events are still being retried (or the worker is shutting down
+	// and cannot make a fresh request): queue the event so that it is delivered
+	// in order and picked up by the final flush.
+	if w.outboxPending() || ctx.Err() != nil {
 		w.queueFailedWebhook(job, nil)
 		return
 	}
@@ -954,10 +995,10 @@ func (w *Worker) sendWebhook(ctx context.Context, eventType webhook.EventType, d
 		return
 	}
 
-	if w.isShutdownRequested() || ctx.Err() != nil {
-		log.Warn("webhook delivery failed during shutdown",
+	if result.Permanent {
+		log.Error("webhook rejected with non-retryable status; dropping event",
 			zap.String("event_type", string(eventType)),
-			zap.Int("attempts", result.Attempts),
+			zap.Int("status_code", result.StatusCode),
 			zap.String("error", result.Error),
 		)
 		return
@@ -1083,13 +1124,25 @@ func (w *Worker) getAudioHealth() string {
 // transitionToError handles transitioning to error state.
 func (w *Worker) transitionToError(ctx context.Context, reason string) {
 	w.setState(StateError)
-	w.reportStatus(ctx, model.StatusError, nil)
 	if len(reason) > 500 {
 		reason = reason[:500]
 	}
 	w.sendWebhook(ctx, webhook.EventMonitorError, map[string]interface{}{
 		"reason": reason,
 	})
+	// Deliver monitor.error before reporting the error phase, which lets the
+	// Pod be reclaimed.
+	w.drainTerminal()
+	w.reportFinalStatus(model.StatusError)
+}
+
+// reportFinalStatus reports a terminal phase with a fresh, bounded context:
+// the worker context may already be cancelled by a shutdown that arrived
+// while queued webhooks were being drained.
+func (w *Worker) reportFinalStatus(status model.MonitorStatus) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	w.reportStatus(ctx, status, nil)
 }
 
 // gracefulShutdown performs cleanup on shutdown.

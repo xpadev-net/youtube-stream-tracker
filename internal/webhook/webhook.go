@@ -78,6 +78,10 @@ type SendResult struct {
 	Attempts   int
 	StatusCode int
 	Error      string
+	// Permanent is set when the receiver answered with a status that will not
+	// succeed on retry (e.g. 410). Callers should drop the event instead of
+	// retrying it.
+	Permanent bool
 }
 
 // Send sends a webhook to the specified URL with retries.
@@ -153,6 +157,7 @@ func (s *Sender) sendWithRetries(ctx context.Context, webhookURL string, payload
 
 		// Permanent client errors will not succeed on retry.
 		if err == nil && !isRetryableStatus(statusCode) {
+			result.Permanent = true
 			log.Error("webhook delivery failed with non-retryable status",
 				zap.String("url", webhookURL),
 				zap.String("event_type", string(payload.EventType)),
