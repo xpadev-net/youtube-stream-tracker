@@ -15,6 +15,11 @@ gateway:
   # the client IP is the TCP peer address. Set this when behind an ingress so
   # per-client rate limiting sees the real client IP, e.g. "10.0.0.0/8".
   trustedProxies: ""
+  # Workers receive a per-monitor token derived from the internal API key.
+  # While true, the gateway also accepts the master internal key on the
+  # internal API so workers started before the upgrade keep working. Set to
+  # false once all old worker Pods are gone.
+  allowLegacyInternalKey: true
   resources:
     limits:
       cpu: 500m

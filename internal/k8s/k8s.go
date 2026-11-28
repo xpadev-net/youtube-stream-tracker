@@ -22,6 +22,7 @@ import (
 	"github.com/xpadev-net/youtube-stream-tracker/internal/k8s/apis/streamtracker/v1alpha1"
 	"github.com/xpadev-net/youtube-stream-tracker/internal/log"
 	"github.com/xpadev-net/youtube-stream-tracker/internal/model"
+	"github.com/xpadev-net/youtube-stream-tracker/internal/monitortoken"
 	"go.uber.org/zap"
 )
 
@@ -109,17 +110,19 @@ func NewClient(cfg Config) (*Client, error) {
 
 // CreatePodParams contains parameters for creating a worker pod.
 type CreatePodParams struct {
-	MonitorID             string
-	StreamURL             string
-	CallbackURL           string
-	InternalAPIKey        string
-	WebhookURL            string
-	WebhookSigningKey     string
-	Config                *model.MonitorConfig
-	Metadata              json.RawMessage
-	HTTPProxy             string
-	HTTPSProxy            string
-	SecretsName           string
+	MonitorID         string
+	StreamURL         string
+	CallbackURL       string
+	InternalAPIKey    string
+	WebhookURL        string
+	WebhookSigningKey string
+	Config            *model.MonitorConfig
+	Metadata          json.RawMessage
+	HTTPProxy         string
+	HTTPSProxy        string
+	SecretsName       string
+	// InternalAPIKeyName is deprecated and ignored: workers get a derived
+	// per-monitor token instead of a reference to the master key secret.
 	InternalAPIKeyName    string
 	WebhookSigningKeyName string
 	// OwnerUID/OwnerName identify the owning StreamMonitor custom
@@ -156,25 +159,16 @@ func (c *Client) CreateWorkerPod(ctx context.Context, params CreatePodParams) (*
 		{Name: "WEBHOOK_URL", Value: params.WebhookURL},
 		{Name: "CONFIG_JSON", Value: string(configJSON)},
 	}
+	// The worker only ever receives a token scoped to its own monitor, never
+	// the gateway's master internal key.
+	workerToken := monitortoken.Derive(params.InternalAPIKey, params.MonitorID)
 	if params.SecretsName != "" {
-		internalKey := params.InternalAPIKeyName
-		if internalKey == "" {
-			internalKey = "internal-api-key"
-		}
 		signingKey := params.WebhookSigningKeyName
 		if signingKey == "" {
 			signingKey = "webhook-signing-key"
 		}
 		envVars = append(envVars,
-			corev1.EnvVar{
-				Name: "INTERNAL_API_KEY",
-				ValueFrom: &corev1.EnvVarSource{
-					SecretKeyRef: &corev1.SecretKeySelector{
-						LocalObjectReference: corev1.LocalObjectReference{Name: params.SecretsName},
-						Key:                  internalKey,
-					},
-				},
-			},
+			corev1.EnvVar{Name: "INTERNAL_API_KEY", Value: workerToken},
 			corev1.EnvVar{
 				Name: "WEBHOOK_SIGNING_KEY",
 				ValueFrom: &corev1.EnvVarSource{
@@ -187,7 +181,7 @@ func (c *Client) CreateWorkerPod(ctx context.Context, params CreatePodParams) (*
 		)
 	} else {
 		envVars = append(envVars,
-			corev1.EnvVar{Name: "INTERNAL_API_KEY", Value: params.InternalAPIKey},
+			corev1.EnvVar{Name: "INTERNAL_API_KEY", Value: workerToken},
 			corev1.EnvVar{Name: "WEBHOOK_SIGNING_KEY", Value: params.WebhookSigningKey},
 		)
 	}

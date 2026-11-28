@@ -190,7 +190,7 @@ func main() {
 
 	// Internal API (internal API key auth required)
 	internal := router.Group("/internal/v1")
-	internal.Use(httpapi.InternalAPIKeyAuth(cfg.InternalAPIKey))
+	internal.Use(httpapi.InternalAPIKeyAuth(cfg.InternalAPIKey, cfg.AllowLegacyInternalKey))
 	{
 		internal.PUT("/monitors/:monitor_id/status", handler.UpdateMonitorStatus)
 		internal.POST("/monitors/:monitor_id/terminate", handler.TerminateMonitor)

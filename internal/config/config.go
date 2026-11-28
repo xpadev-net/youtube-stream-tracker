@@ -20,8 +20,11 @@ type GatewayConfig struct {
 	Environment string
 
 	// API Keys
-	APIKey                            string
-	InternalAPIKey                    string
+	APIKey         string
+	InternalAPIKey string
+	// AllowLegacyInternalKey accepts the master INTERNAL_API_KEY on the internal
+	// API (for workers started before per-monitor tokens). Default true.
+	AllowLegacyInternalKey            bool
 	WebhookSigningKey                 string
 	GatewaySecretsName                string
 	GatewayInternalAPIKeySecretKey    string
@@ -109,6 +112,7 @@ func LoadGatewayConfig() (*GatewayConfig, error) {
 		Environment:                       getEnv("ENVIRONMENT", "development"),
 		APIKey:                            getEnv("API_KEY", ""),
 		InternalAPIKey:                    getEnv("INTERNAL_API_KEY", ""),
+		AllowLegacyInternalKey:            l.boolean("ALLOW_LEGACY_INTERNAL_KEY", true),
 		WebhookSigningKey:                 getEnv("WEBHOOK_SIGNING_KEY", ""),
 		ReconcileWebhookURL:               getEnv("RECONCILIATION_WEBHOOK_URL", ""),
 		GatewaySecretsName:                getEnv("GATEWAY_SECRETS_NAME", "stream-monitor-secrets"),

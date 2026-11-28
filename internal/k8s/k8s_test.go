@@ -6,6 +6,8 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/client-go/kubernetes/fake"
+
+	"github.com/xpadev-net/youtube-stream-tracker/internal/monitortoken"
 )
 
 func TestPodNamePrefix(t *testing.T) {
@@ -138,5 +140,35 @@ func TestCreateWorkerPodHardening(t *testing.T) {
 	}
 	if _, ok := res.Requests[corev1.ResourceEphemeralStorage]; !ok {
 		t.Error("ephemeral-storage request is not set")
+	}
+}
+
+// TestCreateWorkerPodUsesPerMonitorToken verifies workers never receive the
+// master internal key, only a token derived for their own monitor.
+func TestCreateWorkerPodUsesPerMonitorToken(t *testing.T) {
+	for _, secretsName := range []string{"", "stream-monitor-secrets"} {
+		c := &Client{clientset: fake.NewSimpleClientset(), namespace: "default", workerImage: "w", workerTag: "latest"}
+		pod, err := c.CreateWorkerPod(context.Background(), CreatePodParams{
+			MonitorID:      "mon-123",
+			OwnerName:      "mon-123",
+			OwnerUID:       "uid-1",
+			InternalAPIKey: "master-key",
+			SecretsName:    secretsName,
+		})
+		if err != nil {
+			t.Fatalf("CreateWorkerPod() error = %v", err)
+		}
+		var found bool
+		for _, e := range pod.Spec.Containers[0].Env {
+			if e.Name == "INTERNAL_API_KEY" {
+				found = true
+				if e.Value == "master-key" || e.ValueFrom != nil || !monitortoken.Verify("master-key", "mon-123", e.Value) {
+					t.Errorf("secrets=%q: INTERNAL_API_KEY = %+v, want derived token", secretsName, e)
+				}
+			}
+		}
+		if !found {
+			t.Errorf("secrets=%q: INTERNAL_API_KEY env missing", secretsName)
+		}
 	}
 }
