@@ -1242,6 +1242,20 @@ func TestAnalyzeNewSegments_SkipsPersistentlyFailingSegment(t *testing.T) {
 	if w.consecutiveBlack != 2 {
 		t.Fatalf("consecutiveBlack = %v, want 2 (reset by gap)", w.consecutiveBlack)
 	}
+	// Skipped as the newest segment: error state must persist until a success.
+	parser.setWindow(testSegment(3, 2), testSegment(4, 2))
+	parser.failURL = testSegment(4, 2).URL
+	for i := 0; i < maxSegmentFailures; i++ {
+		_ = w.analyzeNewSegments(ctx)
+	}
+	if err := w.analyzeNewSegments(ctx); err == nil {
+		t.Fatal("expected error to persist after the last segment was skipped")
+	}
+	parser.failURL = ""
+	parser.setWindow(testSegment(3, 2), testSegment(4, 2), testSegment(5, 2))
+	if err := w.analyzeNewSegments(ctx); err != nil {
+		t.Fatalf("expected recovery after successful analysis, got %v", err)
+	}
 }
 
 func TestAnalyzeNewSegments_StopsBatchOnWebhookFailure(t *testing.T) {

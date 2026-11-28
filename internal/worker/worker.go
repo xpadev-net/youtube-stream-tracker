@@ -98,6 +98,7 @@ type Worker struct {
 	suspendedAlertSent  bool
 	manifestURLChanged  bool
 
+	skippedSegmentErr   error // last error of a skipped segment; cleared by a successful analysis
 	failingSegmentURL   string
 	failingSegmentCount int
 
@@ -524,7 +525,7 @@ func (w *Worker) analyzeNewSegments(ctx context.Context) error {
 		if w.getState() == StateError {
 			return fmt.Errorf("webhook delivery failed")
 		}
-		return nil
+		return w.pendingSkippedErr()
 	}
 
 	if batch.Skipped > 0 {
@@ -555,6 +556,7 @@ func (w *Worker) analyzeNewSegments(ctx context.Context) error {
 		w.mu.Lock()
 		w.failingSegmentURL = ""
 		w.failingSegmentCount = 0
+		w.skippedSegmentErr = nil
 		w.mu.Unlock()
 		if w.getState() == StateError {
 			return fmt.Errorf("webhook delivery failed")
@@ -562,6 +564,17 @@ func (w *Worker) analyzeNewSegments(ctx context.Context) error {
 		if w.isShutdownRequested() {
 			return nil
 		}
+	}
+	return w.pendingSkippedErr()
+}
+
+// pendingSkippedErr keeps the segment-error state alive (so alert.segment_error
+// can fire) until a segment is successfully analyzed after one was skipped.
+func (w *Worker) pendingSkippedErr() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.skippedSegmentErr != nil {
+		return fmt.Errorf("segment skipped after repeated failures: %w", w.skippedSegmentErr)
 	}
 	return nil
 }
@@ -584,6 +597,7 @@ func (w *Worker) giveUpOnSegment(segment *manifest.Segment, cause error) bool {
 	w.lastSegmentURL = segment.URL
 	w.failingSegmentURL = ""
 	w.failingSegmentCount = 0
+	w.skippedSegmentErr = cause
 	w.mu.Unlock()
 
 	log.Warn("giving up on persistently failing segment, treating as gap",
