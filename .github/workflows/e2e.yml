@@ -91,6 +91,13 @@ jobs:
         env:
           ARTIFACT_DIR: e2e-artifacts
         run: test/e2e/smoke.sh ${{ matrix.mode }}
+      - name: Collect cluster diagnostics (setup failures)
+        if: failure()
+        run: |
+          mkdir -p e2e-artifacts
+          kubectl get nodes,pods -A -o wide > e2e-artifacts/cluster-overview.txt 2>&1 || true
+          kubectl describe pods -n kube-system > e2e-artifacts/kube-system-describe.txt 2>&1 || true
+          kubectl get events -A --sort-by=.lastTimestamp > e2e-artifacts/cluster-events.txt 2>&1 || true
       - name: Upload diagnostics
         if: failure()
         uses: actions/upload-artifact@v4
