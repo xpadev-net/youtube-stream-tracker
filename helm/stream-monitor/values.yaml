@@ -100,6 +100,9 @@ monitoring:
   reconcileTimeout: 30
   # How far ahead of scheduled_start_time a reservation gets its worker Pod (Go duration)
   scheduleLeadTime: "10m"
+  # How long completed/stopped/error monitors are kept before the gateway
+  # deletes them (Go duration; "0" disables deletion). Go has no "d" unit: 168h = 7 days.
+  terminalRetention: "168h"
   # Optional webhook URL for reconciliation errors
   reconciliationWebhookUrl: ""
 

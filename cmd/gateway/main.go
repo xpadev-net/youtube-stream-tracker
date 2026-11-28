@@ -162,6 +162,15 @@ func main() {
 	)
 	go schedulePromoter.RunPeriodic(promoterCtx, promoterInterval)
 
+	// Start terminal monitor GC (TERMINAL_RETENTION=0 disables it).
+	var gcCancel context.CancelFunc
+	if cfg.TerminalRetention > 0 {
+		var gcCtx context.Context
+		gcCtx, gcCancel = context.WithCancel(context.Background())
+		collector := k8s.NewTerminalCollector(monitorStore, cfg.TerminalRetention)
+		go collector.RunPeriodic(gcCtx, k8s.GCInterval(cfg.TerminalRetention))
+	}
+
 	// Set Gin mode based on environment
 	if cfg.Environment == "production" {
 		gin.SetMode(gin.ReleaseMode)
@@ -234,6 +243,11 @@ func main() {
 
 	// Stop schedule promoter
 	promoterCancel()
+
+	// Stop terminal monitor GC
+	if gcCancel != nil {
+		gcCancel()
+	}
 
 	// Graceful shutdown
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)

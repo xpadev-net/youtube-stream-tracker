@@ -14,6 +14,14 @@ data:
   GATEWAY_RECONCILE_TIMEOUT: {{ $reconcileTimeout | quote }}
   RECONCILE_TIMEOUT: {{ $reconcileTimeout | quote }}
   SCHEDULE_LEAD_TIME: {{ .Values.monitoring.scheduleLeadTime | default "10m" | quote }}
+  {{- /* terminalRetention: unset/empty -> 168h; 0 (number or "0") must stay 0 to disable GC, so no `default` */}}
+  {{- $terminalRetention := "168h" }}
+  {{- if not (kindIs "invalid" .Values.monitoring.terminalRetention) }}
+  {{- if ne (toString .Values.monitoring.terminalRetention) "" }}
+  {{- $terminalRetention = toString .Values.monitoring.terminalRetention }}
+  {{- end }}
+  {{- end }}
+  TERMINAL_RETENTION: {{ $terminalRetention | quote }}
   {{- if .Values.gateway.trustedProxies }}
   TRUSTED_PROXIES: {{ .Values.gateway.trustedProxies | quote }}
   {{- end }}

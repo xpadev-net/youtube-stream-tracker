@@ -13,7 +13,7 @@ func clearEnv(t *testing.T) {
 	for _, k := range []string{
 		"PORT", "ENVIRONMENT", "API_KEY", "INTERNAL_API_KEY", "WEBHOOK_SIGNING_KEY",
 		"IN_CLUSTER", "MAX_MONITORS", "RECONCILE_ON_BOOT", "GATEWAY_RECONCILE_TIMEOUT",
-		"RECONCILE_TIMEOUT", "RECONCILE_INTERVAL", "SCHEDULE_LEAD_TIME", "READ_TIMEOUT",
+		"RECONCILE_TIMEOUT", "RECONCILE_INTERVAL", "SCHEDULE_LEAD_TIME", "TERMINAL_RETENTION", "READ_TIMEOUT",
 		"READ_HEADER_TIMEOUT", "WRITE_TIMEOUT", "SHUTDOWN_TIMEOUT", "TRUSTED_PROXIES",
 		"MONITOR_ID", "STREAM_URL", "CALLBACK_URL", "CONFIG_JSON", "METADATA_JSON",
 		"WAITING_MODE_INITIAL_INTERVAL", "WAITING_MODE_DELAYED_INTERVAL",
@@ -40,7 +40,7 @@ func TestLoadGatewayConfigDefaults(t *testing.T) {
 		t.Fatal(err)
 	}
 	if cfg.MaxMonitors != 50 || cfg.Port != 8080 || cfg.ReconcileInterval != 5*time.Minute ||
-		cfg.ReadHeaderTimeout != 10*time.Second || len(cfg.TrustedProxies) != 0 {
+		cfg.ReadHeaderTimeout != 10*time.Second || cfg.TerminalRetention != 168*time.Hour || len(cfg.TrustedProxies) != 0 {
 		t.Fatalf("unexpected defaults: %+v", cfg)
 	}
 }
@@ -86,6 +86,8 @@ func TestLoadGatewayConfigInvalid(t *testing.T) {
 		{"RECONCILE_INTERVAL", "5"},
 		{"RECONCILE_INTERVAL", "-1m"},
 		{"SCHEDULE_LEAD_TIME", "ten minutes"},
+		{"TERMINAL_RETENTION", "7d"},
+		{"TERMINAL_RETENTION", "-1h"},
 		{"GATEWAY_RECONCILE_TIMEOUT", "30"},
 		{"READ_HEADER_TIMEOUT", "-1s"},
 		{"IN_CLUSTER", "maybe"},
@@ -174,5 +176,17 @@ func TestLoadGatewayConfigWorkerProxy(t *testing.T) {
 	}
 	if cfg.WorkerHTTPProxy != "http://w:3128" || cfg.WorkerHTTPSProxy != "http://w:3129" {
 		t.Errorf("worker proxy = %q/%q", cfg.WorkerHTTPProxy, cfg.WorkerHTTPSProxy)
+	}
+}
+
+func TestLoadGatewayConfigTerminalRetentionZeroDisables(t *testing.T) {
+	setGatewayBase(t)
+	t.Setenv("TERMINAL_RETENTION", "0")
+	cfg, err := LoadGatewayConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.TerminalRetention != 0 {
+		t.Fatalf("TerminalRetention = %v, want 0", cfg.TerminalRetention)
 	}
 }

@@ -57,6 +57,17 @@ jobs:
         run: helm template stream-monitor helm/stream-monitor > /dev/null
       - name: Helm template (networkPolicy enabled)
         run: helm template stream-monitor helm/stream-monitor --set networkPolicy.enabled=true > /dev/null
+      - name: Helm template (terminalRetention values)
+        run: |
+          check() { # $1: expected value, rest: helm args
+            want="$1"; shift
+            got=$(helm template stream-monitor helm/stream-monitor "$@" | grep 'TERMINAL_RETENTION:' | awk '{print $2}' | tr -d '"')
+            [ "$got" = "$want" ] || { echo "TERMINAL_RETENTION: want '$want' got '$got' ($*)"; exit 1; }
+          }
+          check 168h
+          check 0 --set monitoring.terminalRetention=0
+          check 0 --set-string monitoring.terminalRetention=0
+          check 24h --set monitoring.terminalRetention=24h
 
   docker-build:
     runs-on: ubuntu-latest
