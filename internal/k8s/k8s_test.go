@@ -140,3 +140,41 @@ func TestCreateWorkerPodHardening(t *testing.T) {
 		t.Error("ephemeral-storage request is not set")
 	}
 }
+
+func envMap(pod *corev1.Pod) map[string]string {
+	m := map[string]string{}
+	for _, e := range pod.Spec.Containers[0].Env {
+		m[e.Name] = e.Value
+	}
+	return m
+}
+
+func TestCreateWorkerPodProxyEnv(t *testing.T) {
+	c := &Client{
+		clientset:        fake.NewSimpleClientset(),
+		namespace:        "default",
+		workerImage:      "w",
+		workerTag:        "latest",
+		workerHTTPProxy:  "http://proxy:3128",
+		workerHTTPSProxy: "http://proxy:3129",
+	}
+	pod, err := c.CreateWorkerPod(context.Background(), CreatePodParams{MonitorID: "mon-1", OwnerName: "mon-1", OwnerUID: "u"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := envMap(pod)
+	if env["HTTP_PROXY"] != "http://proxy:3128" || env["HTTPS_PROXY"] != "http://proxy:3129" {
+		t.Errorf("proxy env = %v/%v", env["HTTP_PROXY"], env["HTTPS_PROXY"])
+	}
+
+	// No proxy configured: nothing is injected.
+	c2 := &Client{clientset: fake.NewSimpleClientset(), namespace: "default", workerImage: "w", workerTag: "latest"}
+	pod2, err := c2.CreateWorkerPod(context.Background(), CreatePodParams{MonitorID: "mon-2", OwnerName: "mon-2", OwnerUID: "u"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	env2 := envMap(pod2)
+	if _, ok := env2["HTTP_PROXY"]; ok {
+		t.Error("HTTP_PROXY must not be set without configuration")
+	}
+}

@@ -92,7 +92,10 @@ monitoring:
   # Optional webhook URL for reconciliation errors
   reconciliationWebhookUrl: ""
 
-# Proxy configuration (optional)
+# Proxy for worker Pods only (optional). Passed to workers as HTTP_PROXY/HTTPS_PROXY
+# and used by yt-dlp/streamlink. The gateway itself (and its Kubernetes API
+# traffic) never uses this proxy; worker manifest/segment/webhook/callback HTTP
+# clients also connect directly (SSRF-validated dialing).
 proxy:
   http: ""
   https: ""

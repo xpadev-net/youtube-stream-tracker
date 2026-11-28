@@ -29,10 +29,16 @@ type GatewayConfig struct {
 	ReconcileWebhookURL               string
 
 	// Kubernetes
-	PodName           string
-	Namespace         string
-	WorkerImage       string
-	WorkerImageTag    string
+	PodName        string
+	Namespace      string
+	WorkerImage    string
+	WorkerImageTag string
+	// WorkerHTTPProxy / WorkerHTTPSProxy are injected into worker Pods as
+	// HTTP_PROXY / HTTPS_PROXY (used by yt-dlp/streamlink). They are
+	// deliberately NOT the gateway's own HTTP_PROXY/HTTPS_PROXY so that the
+	// gateway's Kubernetes API traffic is never routed through the proxy.
+	WorkerHTTPProxy   string
+	WorkerHTTPSProxy  string
 	InCluster         bool
 	KubeConfigPath    string
 	MaxMonitors       int
@@ -118,6 +124,8 @@ func LoadGatewayConfig() (*GatewayConfig, error) {
 		Namespace:                         getEnv("NAMESPACE", "default"),
 		WorkerImage:                       getEnv("WORKER_IMAGE", "stream-monitor-worker"),
 		WorkerImageTag:                    getEnv("WORKER_IMAGE_TAG", "latest"),
+		WorkerHTTPProxy:                   getEnv("WORKER_HTTP_PROXY", ""),
+		WorkerHTTPSProxy:                  getEnv("WORKER_HTTPS_PROXY", ""),
 		InCluster:                         l.boolean("IN_CLUSTER", false),
 		KubeConfigPath:                    getEnv("KUBECONFIG", ""),
 		MaxMonitors:                       l.intRange("MAX_MONITORS", 50, 1, math.MaxInt32),

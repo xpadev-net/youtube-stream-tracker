@@ -162,3 +162,17 @@ func TestLoadWorkerConfigInvalid(t *testing.T) {
 		})
 	}
 }
+
+func TestLoadGatewayConfigWorkerProxy(t *testing.T) {
+	setGatewayBase(t)
+	t.Setenv("HTTP_PROXY", "http://gw-proxy:1")
+	t.Setenv("WORKER_HTTP_PROXY", "http://w:3128")
+	t.Setenv("WORKER_HTTPS_PROXY", "http://w:3129")
+	cfg, err := LoadGatewayConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.WorkerHTTPProxy != "http://w:3128" || cfg.WorkerHTTPSProxy != "http://w:3129" {
+		t.Errorf("worker proxy = %q/%q", cfg.WorkerHTTPProxy, cfg.WorkerHTTPSProxy)
+	}
+}
