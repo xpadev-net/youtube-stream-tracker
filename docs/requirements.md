@@ -342,7 +342,7 @@ GET /api/v1/monitors
 | 失敗時処理   | **監視ジョブは削除しない**。1時間を超えて送信できなかったイベントはエラーログに記録して破棄し、監視は継続する。Worker 終了時は未送信イベントに最後の送信を1回試みる（最大20秒） |
 | Timestamp    | リトライ時も初回生成時の値を保持（変更しない）。これによりイベント発生順序を保証する |
 
-> 変更履歴: 従来は「全リトライ失敗（約7秒）で監視ジョブを削除」としていたが、受信側の短時間の障害で監視が失われるため上記に変更した（`webhook_delivery_failed` による terminate は Worker からは呼ばれない）。
+> 変更履歴: 従来は「全リトライ失敗（約7秒）で監視ジョブを削除」としていたが、受信側の短時間の障害で監視が失われるため上記に変更した（`webhook_delivery_failed` による監視の終了は行われない。Worker から監視を削除する内部APIは廃止済み）。
 
 ---
 
@@ -873,7 +873,6 @@ WorkerはAPI Gatewayの内部APIを通じて状態を報告する。
 
 ```
 PUT /internal/v1/monitors/{monitor_id}/status
-POST /internal/v1/monitors/{monitor_id}/terminate
 ```
 
 #### リクエストボディ
@@ -890,14 +889,6 @@ POST /internal/v1/monitors/{monitor_id}/terminate
     "blackout_events": 0,
     "silence_events": 1
   }
-}
-```
-
-Workerが監視の削除を要求するための API。Webhook送信失敗では呼ばれない（4.4 参照）。
-
-```json
-{
-  "reason": "..."
 }
 ```
 

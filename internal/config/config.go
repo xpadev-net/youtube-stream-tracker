@@ -23,7 +23,7 @@ type GatewayConfig struct {
 	APIKey         string
 	InternalAPIKey string
 	// AllowLegacyInternalKey accepts the master INTERNAL_API_KEY on the internal
-	// API (for workers started before per-monitor tokens). Default true.
+	// API (for workers started before per-monitor tokens). Default false.
 	AllowLegacyInternalKey bool
 	// LegacyWorkerKey makes new workers receive the master key instead of a
 	// per-monitor token. Only for the first step of a rolling upgrade from a
@@ -126,7 +126,7 @@ func LoadGatewayConfig() (*GatewayConfig, error) {
 		Environment:                       getEnv("ENVIRONMENT", "development"),
 		APIKey:                            getEnv("API_KEY", ""),
 		InternalAPIKey:                    getEnv("INTERNAL_API_KEY", ""),
-		AllowLegacyInternalKey:            l.boolean("ALLOW_LEGACY_INTERNAL_KEY", true),
+		AllowLegacyInternalKey:            l.boolean("ALLOW_LEGACY_INTERNAL_KEY", false),
 		LegacyWorkerKey:                   l.boolean("LEGACY_WORKER_INTERNAL_KEY", false),
 		WebhookSigningKey:                 getEnv("WEBHOOK_SIGNING_KEY", ""),
 		ReconcileWebhookURL:               getEnv("RECONCILIATION_WEBHOOK_URL", ""),

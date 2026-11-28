@@ -65,7 +65,6 @@ type SegmentAnalyzer interface {
 // CallbackReporter provides gateway internal API operations.
 type CallbackReporter interface {
 	ReportStatus(ctx context.Context, monitorID string, status model.MonitorStatus, update *StatusUpdate) error
-	TerminateMonitor(ctx context.Context, monitorID string, reason string) error
 }
 
 // YtDlpClient provides stream status and manifest lookup.
