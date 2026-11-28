@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net/url"
 	"os/exec"
 	"strings"
 	"time"
@@ -62,12 +64,19 @@ type Format struct {
 	Resolution string  `json:"resolution,omitempty"`
 }
 
+const (
+	// DefaultCommandTimeout bounds each yt-dlp / streamlink invocation.
+	DefaultCommandTimeout = 60 * time.Second
+	killWaitDelay         = 2 * time.Second
+)
+
 // Client wraps yt-dlp command execution.
 type Client struct {
 	ytdlpPath      string
 	streamlinkPath string
 	httpProxy      string
 	httpsProxy     string
+	commandTimeout time.Duration
 }
 
 // NewClient creates a new yt-dlp client.
@@ -83,7 +92,47 @@ func NewClient(ytdlpPath, streamlinkPath, httpProxy, httpsProxy string) *Client 
 		streamlinkPath: streamlinkPath,
 		httpProxy:      httpProxy,
 		httpsProxy:     httpsProxy,
+		commandTimeout: DefaultCommandTimeout,
 	}
+}
+
+// SetCommandTimeout overrides the per-command timeout. Non-positive values are ignored.
+func (c *Client) SetCommandTimeout(d time.Duration) {
+	if d > 0 {
+		c.commandTimeout = d
+	}
+}
+
+// proxyFor selects the proxy for a target URL by scheme, falling back to the other one.
+func (c *Client) proxyFor(rawURL string) string {
+	if u, err := url.Parse(rawURL); err == nil && strings.EqualFold(u.Scheme, "http") {
+		if c.httpProxy != "" {
+			return c.httpProxy
+		}
+		return c.httpsProxy
+	}
+	if c.httpsProxy != "" {
+		return c.httpsProxy
+	}
+	return c.httpProxy
+}
+
+// run executes a command with the per-command timeout.
+func (c *Client) run(ctx context.Context, name string, args []string) (stdout, stderr string, err error) {
+	cctx, cancel := context.WithTimeout(ctx, c.commandTimeout)
+	defer cancel()
+
+	cmd := exec.CommandContext(cctx, name, args...)
+	cmd.WaitDelay = killWaitDelay
+	var outBuf, errBuf bytes.Buffer
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &errBuf
+
+	err = cmd.Run()
+	if err != nil && errors.Is(cctx.Err(), context.DeadlineExceeded) {
+		err = fmt.Errorf("command timed out (deadline exceeded): %w", context.DeadlineExceeded)
+	}
+	return outBuf.String(), errBuf.String(), err
 }
 
 // GetStreamInfo retrieves stream information using yt-dlp.
@@ -94,24 +143,20 @@ func (c *Client) GetStreamInfo(ctx context.Context, streamURL string) (*StreamIn
 		"--no-warnings",
 	}
 
-	if c.httpProxy != "" {
-		args = append(args, "--proxy", c.httpProxy)
+	if proxy := c.proxyFor(streamURL); proxy != "" {
+		args = append(args, "--proxy", proxy)
 	}
 
-	args = append(args, streamURL)
+	// "--" prevents the URL from being interpreted as an option.
+	args = append(args, "--", streamURL)
 
-	cmd := exec.CommandContext(ctx, c.ytdlpPath, args...)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-
-	err := cmd.Run()
+	stdout, stderr, err := c.run(ctx, c.ytdlpPath, args)
 	if err != nil {
-		return nil, fmt.Errorf("yt-dlp failed: %w (stderr: %s)", err, stderr.String())
+		return nil, fmt.Errorf("yt-dlp failed: %w (stderr: %s)", err, stderr)
 	}
 
 	var info StreamInfo
-	if err := json.Unmarshal(stdout.Bytes(), &info); err != nil {
+	if err := json.Unmarshal([]byte(stdout), &info); err != nil {
 		return nil, fmt.Errorf("parse yt-dlp output: %w", err)
 	}
 
@@ -133,24 +178,22 @@ func (c *Client) GetManifestURL(ctx context.Context, streamURL string) (string, 
 		"--quiet",
 	}
 
-	if c.httpProxy != "" {
-		args = append(args, "--proxy", c.httpProxy)
+	if proxy := c.proxyFor(streamURL); proxy != "" {
+		args = append(args, "--proxy", proxy)
 	}
 
-	args = append(args, streamURL)
+	args = append(args, "--", streamURL)
 
-	cmd := exec.CommandContext(ctx, c.ytdlpPath, args...)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-
-	err := cmd.Run()
+	stdout, _, err := c.run(ctx, c.ytdlpPath, args)
 	if err != nil {
-		// Try streamlink as fallback
+		// Try streamlink as fallback (unless the caller's context is done)
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
 		return c.getManifestURLWithStreamlink(ctx, streamURL)
 	}
 
-	url := strings.TrimSpace(stdout.String())
+	url := strings.TrimSpace(stdout)
 	if url == "" {
 		return c.getManifestURLWithStreamlink(ctx, streamURL)
 	}
@@ -160,23 +203,21 @@ func (c *Client) GetManifestURL(ctx context.Context, streamURL string) (string, 
 
 // getManifestURLWithStreamlink is a fallback using streamlink.
 func (c *Client) getManifestURLWithStreamlink(ctx context.Context, streamURL string) (string, error) {
-	args := []string{
-		"--stream-url",
-		streamURL,
-		"worst",
+	args := []string{"--stream-url"}
+	if c.httpProxy != "" {
+		args = append(args, "--http-proxy", c.httpProxy)
 	}
+	if c.httpsProxy != "" {
+		args = append(args, "--https-proxy", c.httpsProxy)
+	}
+	args = append(args, "--", streamURL, "worst")
 
-	cmd := exec.CommandContext(ctx, c.streamlinkPath, args...)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-
-	err := cmd.Run()
+	stdout, stderr, err := c.run(ctx, c.streamlinkPath, args)
 	if err != nil {
-		return "", fmt.Errorf("streamlink failed: %w (stderr: %s)", err, stderr.String())
+		return "", fmt.Errorf("streamlink failed: %w (stderr: %s)", err, stderr)
 	}
 
-	url := strings.TrimSpace(stdout.String())
+	url := strings.TrimSpace(stdout)
 	if url == "" {
 		return "", fmt.Errorf("no manifest URL returned")
 	}
