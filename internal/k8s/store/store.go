@@ -996,6 +996,85 @@ func (s *Store) Delete(ctx context.Context, id string) error {
 	return nil
 }
 
+// terminalPhases are the phases a monitor never leaves.
+var terminalPhases = []model.MonitorStatus{model.StatusCompleted, model.StatusStopped, model.StatusError}
+
+// ListTerminalOlderThan returns monitors in a terminal phase whose
+// status.phaseTransitionTime is before cutoff, from the informer cache.
+// Monitors without a phaseTransitionTime (written by an older gateway) are
+// never returned: their age is unknown, so they are not garbage-collected.
+func (s *Store) ListTerminalOlderThan(ctx context.Context, cutoff time.Time) ([]*model.Monitor, error) {
+	var monitors []*model.Monitor
+	for _, phase := range terminalPhases {
+		objs, err := s.informer.GetIndexer().ByIndex(indexPhase, string(phase))
+		if err != nil {
+			return nil, fmt.Errorf("list by phase %s: %w", phase, err)
+		}
+		for _, obj := range objs {
+			u, ok := obj.(*unstructured.Unstructured)
+			if !ok {
+				continue
+			}
+			sm, err := fromUnstructured(u)
+			if err != nil {
+				continue
+			}
+			m := toMonitor(sm)
+			if m.PhaseChangedAt == nil || !m.PhaseChangedAt.Before(cutoff) {
+				continue
+			}
+			monitors = append(monitors, m)
+		}
+	}
+	sort.Slice(monitors, func(i, j int) bool {
+		return monitors[i].PhaseChangedAt.Before(*monitors[j].PhaseChangedAt)
+	})
+	return monitors, nil
+}
+
+// DeleteTerminalIfOlderThan deletes a monitor only if, on a fresh live read,
+// it is still in a terminal phase and its phaseTransitionTime is before
+// cutoff. The delete carries UID and resourceVersion preconditions, so a
+// monitor that was replaced or modified after the live read is left alone.
+// Returns (false, nil) when the conditions do not hold or the precondition
+// failed.
+func (s *Store) DeleteTerminalIfOlderThan(ctx context.Context, id string, cutoff time.Time) (bool, error) {
+	live, err := s.getLive(ctx, id)
+	if err != nil {
+		if errors.Is(err, ErrMonitorNotFound) {
+			return false, nil
+		}
+		return false, err
+	}
+	phase, _, err := unstructured.NestedString(live.Object, "status", "phase")
+	if err != nil {
+		return false, fmt.Errorf("read current phase: %w", err)
+	}
+	if !isTerminalPhase(model.MonitorStatus(phase)) {
+		return false, nil
+	}
+	ts, found, _ := unstructured.NestedString(live.Object, "status", "phaseTransitionTime")
+	if !found {
+		return false, nil
+	}
+	t, perr := time.Parse(time.RFC3339, ts)
+	if perr != nil || !t.Before(cutoff) {
+		return false, nil
+	}
+
+	uid, rv := live.GetUID(), live.GetResourceVersion()
+	err = s.dyn.Resource(v1alpha1.GVR).Namespace(s.namespace).Delete(ctx, id, metav1.DeleteOptions{
+		Preconditions: &metav1.Preconditions{UID: &uid, ResourceVersion: &rv},
+	})
+	if err != nil {
+		if k8serrors.IsNotFound(err) || k8serrors.IsConflict(err) {
+			return false, nil
+		}
+		return false, fmt.Errorf("delete StreamMonitor: %w", err)
+	}
+	return true, nil
+}
+
 // GetActiveMonitors returns all monitors with active status
 // (initializing, waiting, monitoring) from the informer's local cache.
 func (s *Store) GetActiveMonitors(ctx context.Context) ([]*model.Monitor, error) {

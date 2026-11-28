@@ -1365,6 +1365,7 @@ stream-monitor/
 | `HTTP_PROXY` / `HTTPS_PROXY` | Worker 用: `yt-dlp` 使用時のプロキシ設定（IPブロック回避用）。Gateway は `WORKER_HTTP_PROXY` / `WORKER_HTTPS_PROXY` で受け取り Worker Pod に注入する（Gateway 自身の k8s API 通信には使われない） | -    |
 | `GATEWAY_RECONCILE_TIMEOUT`  | 起動時再整合のタイムアウト（デフォルト: 30秒）    | -    |
 | `SCHEDULE_LEAD_TIME`         | `scheduled_start_time` の何前に予約へ Worker Pod を作成するか（Go duration、デフォルト: 10m） | -    |
+| `TERMINAL_RETENTION`         | 終端フェーズ（completed/stopped/error）の StreamMonitor を `status.phaseTransitionTime` から何時間保持するか（Go duration、デフォルト: 168h、`0` で自動削除を無効化。`phaseTransitionTime` 不明の CR は削除しない） | -    |
 
 ### 14.3 RBAC設定
 

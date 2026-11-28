@@ -55,6 +55,10 @@ type GatewayConfig struct {
 	// ScheduleLeadTime is how far ahead of scheduled_start_time a reservation
 	// is promoted to a Pod-backed monitor.
 	ScheduleLeadTime time.Duration
+	// TerminalRetention is how long a monitor in a terminal phase
+	// (completed/stopped/error) is kept before the gateway deletes it. 0
+	// disables garbage collection.
+	TerminalRetention time.Duration
 
 	// Timeouts
 	ReadTimeout       time.Duration
@@ -143,6 +147,8 @@ func LoadGatewayConfig() (*GatewayConfig, error) {
 		// 0 disables periodic reconciliation.
 		ReconcileInterval: l.duration("RECONCILE_INTERVAL", 5*time.Minute, 0),
 		ScheduleLeadTime:  l.duration("SCHEDULE_LEAD_TIME", 10*time.Minute, 0),
+		// 0 disables garbage collection of terminal monitors.
+		TerminalRetention: l.duration("TERMINAL_RETENTION", 168*time.Hour, 0),
 		// 0 means "no timeout" for the HTTP server timeouts.
 		ReadTimeout:       l.duration("READ_TIMEOUT", 30*time.Second, 0),
 		ReadHeaderTimeout: l.duration("READ_HEADER_TIMEOUT", 10*time.Second, 0),

@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -704,5 +705,77 @@ func TestReportStatusRejectedWritesNoStats(t *testing.T) {
 	live, _ := s.getLive(ctx, "mon-rj")
 	if v, _, _ := unstructured.NestedInt64(live.Object, "status", "totalSegments"); v != 0 {
 		t.Errorf("totalSegments = %d, want 0", v)
+	}
+}
+
+// setPhaseAt rewrites status.phase / phaseTransitionTime directly on the live
+// object (ts == "" removes the timestamp) to simulate an aged monitor.
+func setPhaseAt(t *testing.T, s *Store, id string, phase model.MonitorStatus, ts string) {
+	t.Helper()
+	ctx := context.Background()
+	live, err := s.getLive(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = unstructured.SetNestedField(live.Object, string(phase), "status", "phase")
+	if ts == "" {
+		unstructured.RemoveNestedField(live.Object, "status", "phaseTransitionTime")
+	} else {
+		_ = unstructured.SetNestedField(live.Object, ts, "status", "phaseTransitionTime")
+	}
+	if _, err := s.dyn.Resource(v1alpha1.GVR).Namespace(s.namespace).UpdateStatus(ctx, live, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	waitForStatus(t, s, id, phase)
+}
+
+func TestTerminalGC(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	cutoff := now.Add(-24 * time.Hour)
+	ts := func(d time.Duration) string { return now.Add(-d).Format(time.RFC3339) }
+
+	for _, id := range []string{"old", "young", "unknown", "active", "boundary"} {
+		createInPhase(t, s, id, model.StatusInitializing, model.DefaultMonitorConfig())
+	}
+	setPhaseAt(t, s, "old", model.StatusCompleted, ts(48*time.Hour))
+	setPhaseAt(t, s, "young", model.StatusError, ts(time.Hour))
+	setPhaseAt(t, s, "unknown", model.StatusStopped, "")
+	setPhaseAt(t, s, "active", model.StatusMonitoring, ts(48*time.Hour))
+	setPhaseAt(t, s, "boundary", model.StatusStopped, cutoff.Format(time.RFC3339))
+
+	// Wait until the cache reflects the timestamps.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		got, err := s.ListTerminalOlderThan(ctx, cutoff)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got) == 1 && got[0].ID == "old" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("ListTerminalOlderThan = %v, want [old]", got)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	for id, want := range map[string]bool{"old": true, "young": false, "unknown": false, "active": false, "boundary": false} {
+		ok, err := s.DeleteTerminalIfOlderThan(ctx, id, cutoff)
+		if err != nil || ok != want {
+			t.Errorf("%s: ok=%v err=%v, want %v", id, ok, err, want)
+		}
+	}
+	if _, err := s.getLive(ctx, "old"); !errors.Is(err, ErrMonitorNotFound) {
+		t.Errorf("old should be gone: %v", err)
+	}
+	for _, id := range []string{"young", "unknown", "active", "boundary"} {
+		if _, err := s.getLive(ctx, id); err != nil {
+			t.Errorf("%s should remain: %v", id, err)
+		}
+	}
+	if ok, err := s.DeleteTerminalIfOlderThan(ctx, "old", cutoff); ok || err != nil {
+		t.Errorf("deleting missing: ok=%v err=%v", ok, err)
 	}
 }
