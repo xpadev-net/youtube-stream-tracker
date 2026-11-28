@@ -11,6 +11,9 @@ spec:
       {{- include "stream-monitor.gateway.selectorLabels" . | nindent 6 }}
   template:
     metadata:
+      annotations:
+        # Restart Gateways when the ConfigMap (read once at startup) changes.
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
       labels:
         {{- include "stream-monitor.gateway.selectorLabels" . | nindent 8 }}
     spec:

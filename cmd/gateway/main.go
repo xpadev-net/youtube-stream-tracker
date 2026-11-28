@@ -48,11 +48,12 @@ func main() {
 
 	// Create K8s client
 	k8sClient, err := k8s.NewClient(k8s.Config{
-		InCluster:      cfg.InCluster,
-		KubeConfigPath: cfg.KubeConfigPath,
-		Namespace:      cfg.Namespace,
-		WorkerImage:    cfg.WorkerImage,
-		WorkerImageTag: cfg.WorkerImageTag,
+		InCluster:       cfg.InCluster,
+		KubeConfigPath:  cfg.KubeConfigPath,
+		Namespace:       cfg.Namespace,
+		WorkerImage:     cfg.WorkerImage,
+		WorkerImageTag:  cfg.WorkerImageTag,
+		LegacyWorkerKey: cfg.LegacyWorkerKey,
 	})
 	if err != nil {
 		log.Fatal("failed to create k8s client", zap.Error(err))

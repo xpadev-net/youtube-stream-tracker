@@ -43,6 +43,10 @@ type Client struct {
 	namespace   string
 	workerImage string
 	workerTag   string
+
+	// legacyWorkerKey makes new worker Pods receive the master internal key
+	// instead of a per-monitor token (rolling-upgrade compatibility).
+	legacyWorkerKey bool
 }
 
 // Config holds configuration for creating a K8s client.
@@ -52,6 +56,8 @@ type Config struct {
 	Namespace      string
 	WorkerImage    string
 	WorkerImageTag string
+	// LegacyWorkerKey: see Client.legacyWorkerKey.
+	LegacyWorkerKey bool
 }
 
 // BuildRESTConfig builds the *rest.Config used to talk to the Kubernetes
@@ -105,6 +111,8 @@ func NewClient(cfg Config) (*Client, error) {
 		namespace:   namespace,
 		workerImage: cfg.WorkerImage,
 		workerTag:   cfg.WorkerImageTag,
+
+		legacyWorkerKey: cfg.LegacyWorkerKey,
 	}, nil
 }
 
@@ -121,8 +129,7 @@ type CreatePodParams struct {
 	HTTPProxy         string
 	HTTPSProxy        string
 	SecretsName       string
-	// InternalAPIKeyName is deprecated and ignored: workers get a derived
-	// per-monitor token instead of a reference to the master key secret.
+	// InternalAPIKeyName is only used in legacy-worker-key mode.
 	InternalAPIKeyName    string
 	WebhookSigningKeyName string
 	// OwnerUID/OwnerName identify the owning StreamMonitor custom
@@ -159,16 +166,38 @@ func (c *Client) CreateWorkerPod(ctx context.Context, params CreatePodParams) (*
 		{Name: "WEBHOOK_URL", Value: params.WebhookURL},
 		{Name: "CONFIG_JSON", Value: string(configJSON)},
 	}
-	// The worker only ever receives a token scoped to its own monitor, never
-	// the gateway's master internal key.
+	// By default the worker only receives a token scoped to its own monitor,
+	// never the gateway's master internal key. During a rolling upgrade from
+	// a version that predates per-monitor tokens, legacyWorkerKey keeps
+	// issuing the master key so not-yet-upgraded Gateway replicas still
+	// accept worker callbacks.
 	workerToken := monitortoken.Derive(params.InternalAPIKey, params.MonitorID)
+	internalEnv := corev1.EnvVar{Name: "INTERNAL_API_KEY", Value: workerToken}
+	if c.legacyWorkerKey {
+		internalEnv = corev1.EnvVar{Name: "INTERNAL_API_KEY", Value: params.InternalAPIKey}
+		if params.SecretsName != "" {
+			internalKey := params.InternalAPIKeyName
+			if internalKey == "" {
+				internalKey = "internal-api-key"
+			}
+			internalEnv = corev1.EnvVar{
+				Name: "INTERNAL_API_KEY",
+				ValueFrom: &corev1.EnvVarSource{
+					SecretKeyRef: &corev1.SecretKeySelector{
+						LocalObjectReference: corev1.LocalObjectReference{Name: params.SecretsName},
+						Key:                  internalKey,
+					},
+				},
+			}
+		}
+	}
 	if params.SecretsName != "" {
 		signingKey := params.WebhookSigningKeyName
 		if signingKey == "" {
 			signingKey = "webhook-signing-key"
 		}
 		envVars = append(envVars,
-			corev1.EnvVar{Name: "INTERNAL_API_KEY", Value: workerToken},
+			internalEnv,
 			corev1.EnvVar{
 				Name: "WEBHOOK_SIGNING_KEY",
 				ValueFrom: &corev1.EnvVarSource{
@@ -181,7 +210,7 @@ func (c *Client) CreateWorkerPod(ctx context.Context, params CreatePodParams) (*
 		)
 	} else {
 		envVars = append(envVars,
-			corev1.EnvVar{Name: "INTERNAL_API_KEY", Value: workerToken},
+			internalEnv,
 			corev1.EnvVar{Name: "WEBHOOK_SIGNING_KEY", Value: params.WebhookSigningKey},
 		)
 	}

@@ -172,3 +172,18 @@ func TestCreateWorkerPodUsesPerMonitorToken(t *testing.T) {
 		}
 	}
 }
+
+func TestCreateWorkerPodLegacyWorkerKey(t *testing.T) {
+	c := &Client{clientset: fake.NewSimpleClientset(), namespace: "default", workerImage: "w", workerTag: "latest", legacyWorkerKey: true}
+	pod, err := c.CreateWorkerPod(context.Background(), CreatePodParams{
+		MonitorID: "mon-123", OwnerName: "mon-123", OwnerUID: "uid-1", InternalAPIKey: "master-key",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range pod.Spec.Containers[0].Env {
+		if e.Name == "INTERNAL_API_KEY" && e.Value != "master-key" {
+			t.Errorf("legacy mode INTERNAL_API_KEY = %q, want master key", e.Value)
+		}
+	}
+}
