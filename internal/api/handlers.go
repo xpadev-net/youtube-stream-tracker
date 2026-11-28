@@ -194,19 +194,6 @@ func (h *Handler) CreateMonitor(c *gin.Context) {
 		return
 	}
 
-	// Check max monitors limit
-	count, err := h.repo.CountActiveMonitors(c.Request.Context())
-	if err != nil {
-		log.Error("failed to count active monitors", zap.Error(err))
-		httpapi.RespondInternalError(c, "Failed to check monitor limit")
-		return
-	}
-	if count >= h.maxMonitors {
-		httpapi.RespondError(c, http.StatusTooManyRequests, httpapi.ErrCodeMaxMonitors,
-			"Maximum number of active monitors reached")
-		return
-	}
-
 	// Build config
 	config := applyConfigOverrides(model.DefaultMonitorConfig(), req.Config)
 	if err := config.Validate(); err != nil {
@@ -232,8 +219,14 @@ func (h *Handler) CreateMonitor(c *gin.Context) {
 		Config:       config,
 		Metadata:     metadata,
 		InitialPhase: initialPhase,
+		MaxActive:    h.maxMonitors,
 	})
 	if err != nil {
+		if errors.Is(err, store.ErrMaxMonitors) {
+			httpapi.RespondError(c, http.StatusTooManyRequests, httpapi.ErrCodeMaxMonitors,
+				"Maximum number of active monitors reached")
+			return
+		}
 		if errors.Is(err, store.ErrDuplicateMonitor) {
 			httpapi.RespondConflict(c, httpapi.ErrCodeDuplicateMonitor,
 				"A monitor for this stream URL already exists")
@@ -553,13 +546,29 @@ func (h *Handler) UpdateMonitorStatus(c *gin.Context) {
 		}
 	}
 
-	// Update monitor status
-	// The write is conditional on the live phase: terminal phases (notably
+	// One live read + conditional write of phase and stats together. The
+	// write is conditional on the live phase: terminal phases (notably
 	// "stopped", which the gateway itself writes when a reservation expires)
 	// are final and phases never move backwards, so a late worker report
-	// cannot overwrite the gateway's decision. Stats are not written either
-	// for a rejected report.
-	if _, err := h.repo.ReportPhase(c.Request.Context(), monitorID, status); err != nil {
+	// cannot overwrite the gateway's decision (stats are then not written
+	// either). Only the stats fields present in the request are overwritten.
+	report := store.StatsReport{
+		StreamStatus: model.StreamStatus(req.StreamStatus),
+	}
+	if req.Health != nil || req.Statistics != nil || req.StreamStatus != "" {
+		now := time.Now()
+		report.LastCheckAt = &now
+	}
+	if req.Health != nil {
+		report.VideoHealth = model.HealthStatus(req.Health.Video)
+		report.AudioHealth = model.HealthStatus(req.Health.Audio)
+	}
+	if req.Statistics != nil {
+		report.TotalSegments = req.Statistics.TotalSegmentsAnalyzed
+		report.BlackoutEvents = req.Statistics.BlackoutEvents
+		report.SilenceEvents = req.Statistics.SilenceEvents
+	}
+	if _, err := h.repo.ReportStatus(c.Request.Context(), monitorID, status, report); err != nil {
 		if errors.Is(err, store.ErrMonitorNotFound) {
 			httpapi.RespondNotFound(c, "Monitor not found")
 			return
@@ -571,45 +580,6 @@ func (h *Handler) UpdateMonitorStatus(c *gin.Context) {
 		log.Error("failed to update monitor status", zap.Error(err))
 		httpapi.RespondInternalError(c, "Failed to update monitor status")
 		return
-	}
-
-	// Update stats if provided
-	if req.Health != nil || req.Statistics != nil || req.StreamStatus != "" {
-		withStats, err := h.repo.GetWithStats(c.Request.Context(), monitorID)
-		if err != nil {
-			log.Error("failed to get monitor stats", zap.Error(err))
-		} else if withStats.Stats != nil {
-			stats := withStats.Stats
-			now := time.Now()
-			stats.LastCheckAt = &now
-
-			if req.StreamStatus != "" {
-				stats.StreamStatus = model.StreamStatus(req.StreamStatus)
-			}
-			if req.Health != nil {
-				if req.Health.Video != "" {
-					stats.VideoHealth = model.HealthStatus(req.Health.Video)
-				}
-				if req.Health.Audio != "" {
-					stats.AudioHealth = model.HealthStatus(req.Health.Audio)
-				}
-			}
-			if req.Statistics != nil {
-				if req.Statistics.TotalSegmentsAnalyzed != nil {
-					stats.TotalSegments = *req.Statistics.TotalSegmentsAnalyzed
-				}
-				if req.Statistics.BlackoutEvents != nil {
-					stats.BlackoutEvents = *req.Statistics.BlackoutEvents
-				}
-				if req.Statistics.SilenceEvents != nil {
-					stats.SilenceEvents = *req.Statistics.SilenceEvents
-				}
-			}
-
-			if err := h.repo.UpdateStats(c.Request.Context(), stats); err != nil {
-				log.Error("failed to update monitor stats", zap.Error(err))
-			}
-		}
 	}
 
 	log.Info("monitor status updated",

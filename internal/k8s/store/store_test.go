@@ -3,6 +3,9 @@ package store
 import (
 	"context"
 	"errors"
+	"fmt"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -566,5 +569,140 @@ func TestCreateDetectsLegacyUnnormalizedDuplicate(t *testing.T) {
 	})
 	if !errors.Is(err, ErrDuplicateMonitor) {
 		t.Fatalf("err = %v, want ErrDuplicateMonitor", err)
+	}
+}
+
+func TestCreateDetectsLegacyExtraQueryDuplicate(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	if _, err := s.Create(ctx, CreateMonitorParams{
+		ID: "mon-legacy-q", StreamURL: "https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=30&list=PL1",
+		CallbackURL: "https://example.com/cb", Config: model.DefaultMonitorConfig(),
+		InitialPhase: model.StatusInitializing,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_, err := s.Create(ctx, CreateMonitorParams{
+		ID: "mon-new-q", StreamURL: "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+		CallbackURL: "https://example.com/cb", Config: model.DefaultMonitorConfig(),
+		InitialPhase: model.StatusInitializing,
+	})
+	if !errors.Is(err, ErrDuplicateMonitor) {
+		t.Fatalf("err = %v, want ErrDuplicateMonitor", err)
+	}
+}
+
+func TestCreateConcurrentRespectsMaxActive(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	const workers, max = 12, 3
+	var wg sync.WaitGroup
+	var ok, limited atomic.Int32
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			_, err := s.Create(ctx, CreateMonitorParams{
+				ID: fmt.Sprintf("mon-c%d", i), StreamURL: fmt.Sprintf("https://www.youtube.com/watch?v=vid%d", i),
+				CallbackURL: "https://example.com/cb", Config: model.DefaultMonitorConfig(),
+				InitialPhase: model.StatusInitializing, MaxActive: max,
+			})
+			switch {
+			case err == nil:
+				ok.Add(1)
+			case errors.Is(err, ErrMaxMonitors):
+				limited.Add(1)
+			default:
+				t.Errorf("unexpected error: %v", err)
+			}
+		}(i)
+	}
+	wg.Wait()
+	if ok.Load() != max || limited.Load() != workers-max {
+		t.Fatalf("created=%d limited=%d, want %d/%d", ok.Load(), limited.Load(), max, workers-max)
+	}
+}
+
+func TestCreateConcurrentSameURLCreatesOnce(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	var wg sync.WaitGroup
+	var ok, dup atomic.Int32
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			_, err := s.Create(ctx, CreateMonitorParams{
+				ID: fmt.Sprintf("mon-d%d", i), StreamURL: "https://www.youtube.com/watch?v=same",
+				CallbackURL: "https://example.com/cb", Config: model.DefaultMonitorConfig(),
+				InitialPhase: model.StatusInitializing,
+			})
+			switch {
+			case err == nil:
+				ok.Add(1)
+			case errors.Is(err, ErrDuplicateMonitor):
+				dup.Add(1)
+			default:
+				t.Errorf("unexpected error: %v", err)
+			}
+		}(i)
+	}
+	wg.Wait()
+	if ok.Load() != 1 || dup.Load() != 7 {
+		t.Fatalf("created=%d dup=%d, want 1/7", ok.Load(), dup.Load())
+	}
+}
+
+func TestReportStatusOverwritesOnlyProvidedFields(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	if _, err := s.Create(ctx, CreateMonitorParams{
+		ID: "mon-rs", StreamURL: "https://www.youtube.com/watch?v=rs",
+		CallbackURL: "https://example.com/cb", Config: model.DefaultMonitorConfig(),
+		InitialPhase: model.StatusInitializing,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	five, two, nine := 5, 2, 9
+	if _, err := s.ReportStatus(ctx, "mon-rs", model.StatusMonitoring, StatsReport{TotalSegments: &five, BlackoutEvents: &two}); err != nil {
+		t.Fatal(err)
+	}
+	// Second report touches only totalSegments; blackoutEvents must stay 2.
+	if _, err := s.ReportStatus(ctx, "mon-rs", model.StatusMonitoring, StatsReport{TotalSegments: &nine}); err != nil {
+		t.Fatal(err)
+	}
+	live, err := s.getLive(ctx, "mon-rs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v, _, _ := unstructured.NestedInt64(live.Object, "status", "totalSegments"); v != 9 {
+		t.Errorf("totalSegments = %d, want 9", v)
+	}
+	if v, _, _ := unstructured.NestedInt64(live.Object, "status", "blackoutEvents"); v != 2 {
+		t.Errorf("blackoutEvents = %d, want 2 (unchanged)", v)
+	}
+}
+
+func TestReportStatusRejectedWritesNoStats(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	if _, err := s.Create(ctx, CreateMonitorParams{
+		ID: "mon-rj", StreamURL: "https://www.youtube.com/watch?v=rj",
+		CallbackURL: "https://example.com/cb", Config: model.DefaultMonitorConfig(),
+		InitialPhase: model.StatusInitializing,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.UpdateStatus(ctx, "mon-rj", model.StatusStopped); err != nil {
+		t.Fatal(err)
+	}
+	n := 7
+	_, err := s.ReportStatus(ctx, "mon-rj", model.StatusMonitoring, StatsReport{TotalSegments: &n})
+	if !errors.Is(err, ErrPhaseRejected) {
+		t.Fatalf("err = %v, want ErrPhaseRejected", err)
+	}
+	live, _ := s.getLive(ctx, "mon-rj")
+	if v, _, _ := unstructured.NestedInt64(live.Object, "status", "totalSegments"); v != 0 {
+		t.Errorf("totalSegments = %d, want 0", v)
 	}
 }
