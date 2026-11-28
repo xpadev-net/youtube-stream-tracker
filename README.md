@@ -43,7 +43,7 @@ API（外部）
     }
     ```
   - 予約（スケジュール）監視: `config.scheduled_start_time`（予定開始時刻、RFC3339）が `SCHEDULE_LEAD_TIME`（既定 10 分）より先の場合、Worker Pod は作成されず `status: "scheduled"` で受け付けます。開始時刻の `SCHEDULE_LEAD_TIME` 前になると Gateway が自動的に Pod を作成して `initializing` へ遷移します（追加の API 呼び出しは不要）。開始時刻がリード時間以内なら従来どおり即時に Pod を作成します。
-  - `config.scheduled_end_time`（予定終了時刻、RFC3339、任意）: 配信が一度も開始されないまま `scheduled_end_time` ＋ 許容時間（`RECONCILE_TIMEOUT`、既定 30 秒）を過ぎた予約は、Gateway が自動的に `stopped` にし、Pod を削除して `monitor.error`（`reason: "reservation_abandoned"`）の Webhook を送信します。配信が既に `monitoring` の監視は `scheduled_end_time` では停止されません（配信終了は従来どおり Worker が検知します）。`scheduled_end_time` は `PATCH` で延長できます。
+  - `config.scheduled_end_time`（予定終了時刻、RFC3339、任意）: 配信が一度も開始されないまま `scheduled_end_time` ＋ 許容時間（`GATEWAY_RECONCILE_TIMEOUT`、なければ `RECONCILE_TIMEOUT`、既定 30 秒）を過ぎた予約は、Gateway が次回の定期再整合（`RECONCILE_INTERVAL`）で自動的に `stopped` にし、Pod を削除して `monitor.error`（`reason: "reservation_abandoned"`）の Webhook を送信します。配信が既に `monitoring` の監視は `scheduled_end_time` では停止されません（配信終了は従来どおり Worker が検知します）。`scheduled_end_time` は `PATCH` で延長できます。
 - GET `/api/v1/monitors` - モニタ一覧
 - GET `/api/v1/monitors/:monitor_id` - 単一取得
 - DELETE `/api/v1/monitors/:monitor_id` - 停止
@@ -59,7 +59,7 @@ Webhook 仕様
 主要な設定（抜粋）
 - Gateway 側必須環境変数: `API_KEY`, `INTERNAL_API_KEY`, `WEBHOOK_SIGNING_KEY` (`internal/config/config.go` を参照)
 - Worker 側必須環境変数: `MONITOR_ID`, `STREAM_URL`, `CALLBACK_URL`（`internal/config/config.go` を参照）
-- Gateway の予約関連: `SCHEDULE_LEAD_TIME`（予約を Pod 化するリード時間、Go duration、既定 `10m`、Helm では `monitoring.scheduleLeadTime`）、`RECONCILE_INTERVAL`（定期再整合の間隔、既定 `5m`。予約の昇格チェックは `min(RECONCILE_INTERVAL, SCHEDULE_LEAD_TIME/2)` 間隔で動作）、`RECONCILE_TIMEOUT`（`scheduled_end_time` 超過の許容時間を兼ねる）
+- Gateway の予約関連: `SCHEDULE_LEAD_TIME`（予約を Pod 化するリード時間、Go duration、既定 `10m`、Helm では `monitoring.scheduleLeadTime`）、`RECONCILE_INTERVAL`（定期再整合の間隔、既定 `5m`。`RECONCILE_INTERVAL=0` で定期再整合を無効にすると、期限切れ予約の自動停止は起動時の再整合でのみ行われます。予約の昇格チェックは `RECONCILE_INTERVAL`（0 以下なら 1 分）を `SCHEDULE_LEAD_TIME/2` で頭打ちにし、最小 1 秒とした間隔で動作）、`GATEWAY_RECONCILE_TIMEOUT` / `RECONCILE_TIMEOUT`（`scheduled_end_time` 超過の許容時間を兼ねる）
 - FFmpeg/yt-dlp 等の外部実行バイナリは環境変数でパスを指定できます（デフォルトは `ffmpeg`, `ffprobe`, `yt-dlp`, `streamlink`）
 
 開発者向け

@@ -16,7 +16,7 @@ After this change, a caller can register a stream slot ahead of time — the str
 - [x] (2026-11-28) Unit A, foundation (steps 1-3): `scheduled_end_time`, `IsActive()` includes scheduled, `Store.ListScheduled`, `SCHEDULE_LEAD_TIME`, deferred Pod creation in `CreateMonitor`.
 - [x] (2026-11-28) Unit B: `SchedulePromoter` (`internal/k8s/schedule.go`, step 4) and its wiring in `cmd/gateway/main.go`, with unit tests against a fake store and Pod creator. Cluster checks (Concrete Steps 2-5) are not yet run; they belong to unit D.
 - [x] (2026-11-28) Unit C: abandoned-reservation safety net (step 5).
-- [x] (2026-11-28) Unit D: end-to-end validation (Concrete Steps 3-7 against a real kube-apiserver + etcd, not kind; see Artifacts) and docs (README, `docs/requirements.md`).
+- [x] (2026-11-28) Unit D: validation of Concrete Steps 1 and 3-7 (3-7 against a real kube-apiserver + etcd, not kind; see Artifacts) and docs (README, `docs/requirements.md`). Step 2 (image build, `kind load`, `helm install`) was not run because kind cannot start in the available sandbox; only `helm template` was checked. Re-run step 2 on a real kind cluster when one is available.
 
 Rollout note: until unit B ships, a reservation (start more than the lead time away) is never promoted to a Pod. Deploy A, B and C together; do not release A alone.
 
@@ -183,7 +183,7 @@ Unit D validation, 2026-11-28. `kind` could not be used: the cloud sandbox runs 
     scheduled_end_time 07:45:30; observed through 07:45:58 (~28s past end, 5+ ticks past end+5s tolerance):
     phase stays monitoring, Pod stream-monitor-mon-...ae54 still present.
 
-Steps 1-2 (helm install/upgrade on a real cluster, worker image build) were not run; the CRD and Gateway behaviour they cover was exercised directly as above.
+Step 1 (`go test ./internal/k8s/... ./internal/api/...`) passes, as does CI `test`. Step 2 (image build, `kind load`, `helm install`) was not run; `helm template --set monitoring.scheduleLeadTime=30s` renders `SCHEDULE_LEAD_TIME: "30s"` into the ConfigMap, and the Gateway behaviour was exercised directly as above.
 
 ## Outcomes & Retrospective
 
