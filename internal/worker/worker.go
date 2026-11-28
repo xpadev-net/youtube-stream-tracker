@@ -33,6 +33,14 @@ const (
 // a stream.suspended alert is fired.
 const suspensionAlertThreshold = 10 * time.Second
 
+// maxSegmentsPerCycle caps how many unanalyzed segments are processed in one
+// analysis cycle. Segments beyond the cap are treated as missed.
+const maxSegmentsPerCycle = 10
+
+// maxSegmentFailures is how many consecutive cycles a single segment may fail
+// (fetch/save/analyze) before it is skipped as a gap.
+const maxSegmentFailures = 3
+
 // WebhookSender provides webhook delivery.
 type WebhookSender interface {
 	Send(ctx context.Context, url string, payload *webhook.Payload) *webhook.SendResult
@@ -40,7 +48,7 @@ type WebhookSender interface {
 
 // ManifestParser provides manifest parsing operations.
 type ManifestParser interface {
-	GetLatestSegment(ctx context.Context, manifestURL string) (*manifest.Segment, error)
+	GetNewSegments(ctx context.Context, manifestURL string, after *manifest.Segment, maxSegments int) (*manifest.SegmentBatch, error)
 	IsEndList(ctx context.Context, manifestURL string) (bool, error)
 	FetchSegment(ctx context.Context, segmentURL string) ([]byte, error)
 }
@@ -89,6 +97,10 @@ type Worker struct {
 	lastNewSegmentTime  time.Time
 	suspendedAlertSent  bool
 	manifestURLChanged  bool
+
+	skippedSegmentErr   error // last error of a skipped segment; cleared by a successful analysis
+	failingSegmentURL   string
+	failingSegmentCount int
 
 	// Analysis state
 	blackoutStart      *time.Time
@@ -429,7 +441,7 @@ func (w *Worker) monitoringMode(ctx context.Context) error {
 			log.Info("shutdown requested, skipping analysis cycle")
 			return nil
 		}
-		if err := w.analyzeLatestSegment(ctx); err != nil {
+		if err := w.analyzeNewSegments(ctx); err != nil {
 			log.Warn("segment analysis failed", zap.Error(err))
 			if w.handleSegmentError(ctx, err) {
 				if w.getState() == StateError {
@@ -471,10 +483,16 @@ func (w *Worker) checkSuspension(ctx context.Context) {
 	}
 }
 
-// analyzeLatestSegment fetches and analyzes the latest segment.
-func (w *Worker) analyzeLatestSegment(ctx context.Context) error {
+// analyzeNewSegments fetches and analyzes every segment that appeared since
+// the last analyzed one (up to maxSegmentsPerCycle), in playback order, so that
+// blackout/silence durations reflect contiguous analyzed media.
+func (w *Worker) analyzeNewSegments(ctx context.Context) error {
 	w.mu.Lock()
 	manifestURL := w.currentManifestURL
+	var after *manifest.Segment
+	if !w.manifestURLChanged && w.lastSegmentURL != "" {
+		after = &manifest.Segment{Sequence: w.lastSegmentSequence, URL: w.lastSegmentURL}
+	}
 	w.mu.Unlock()
 
 	if w.isShutdownRequested() {
@@ -482,7 +500,6 @@ func (w *Worker) analyzeLatestSegment(ctx context.Context) error {
 		return nil
 	}
 
-	// Get latest segment info
 	isEndList, err := w.manifestParser.IsEndList(ctx, manifestURL)
 	if err != nil {
 		return fmt.Errorf("check endlist: %w", err)
@@ -498,35 +515,121 @@ func (w *Worker) analyzeLatestSegment(ctx context.Context) error {
 		return nil
 	}
 
-	segment, err := w.manifestParser.GetLatestSegment(ctx, manifestURL)
+	batch, err := w.manifestParser.GetNewSegments(ctx, manifestURL, after, maxSegmentsPerCycle)
 	if err != nil {
-		return fmt.Errorf("get latest segment: %w", err)
+		return fmt.Errorf("get new segments: %w", err)
 	}
+
+	if len(batch.Segments) == 0 {
+		w.checkSuspension(ctx)
+		if w.getState() == StateError {
+			return fmt.Errorf("webhook delivery failed")
+		}
+		return w.pendingSkippedErr()
+	}
+
+	if batch.Skipped > 0 {
+		log.Warn("segments were missed between analysis cycles",
+			zap.Uint64("skipped", batch.Skipped),
+			zap.Uint64("next_sequence", batch.Segments[0].Sequence),
+		)
+		w.resetContinuityOnGap()
+	}
+
+	for _, segment := range batch.Segments {
+		// A manifest URL change re-baselines tracking on the first segment only.
+		w.mu.Lock()
+		isRebaseline := w.manifestURLChanged
+		w.manifestURLChanged = false
+		w.mu.Unlock()
+
+		if err := w.analyzeSegment(ctx, segment, isRebaseline); err != nil {
+			if w.getState() == StateError {
+				return err
+			}
+			if !w.giveUpOnSegment(segment, err) {
+				return err
+			}
+			// Persistently failing segment: record a gap and move on.
+			continue
+		}
+		w.mu.Lock()
+		w.failingSegmentURL = ""
+		w.failingSegmentCount = 0
+		w.skippedSegmentErr = nil
+		w.mu.Unlock()
+		if w.getState() == StateError {
+			return fmt.Errorf("webhook delivery failed")
+		}
+		if w.isShutdownRequested() {
+			return nil
+		}
+	}
+	return w.pendingSkippedErr()
+}
+
+// pendingSkippedErr keeps the segment-error state alive (so alert.segment_error
+// can fire) until a segment is successfully analyzed after one was skipped.
+func (w *Worker) pendingSkippedErr() error {
 	w.mu.Lock()
-	w.lastSegmentInfo = segment
-	isRebaseline := w.manifestURLChanged
-	w.manifestURLChanged = false
+	defer w.mu.Unlock()
+	if w.skippedSegmentErr != nil {
+		return fmt.Errorf("segment skipped after repeated failures: %w", w.skippedSegmentErr)
+	}
+	return nil
+}
+
+// giveUpOnSegment counts consecutive failures of the same segment. After
+// maxSegmentFailures it advances the analysis position past the segment (a gap)
+// so newer media is not blocked behind it, and reports true.
+func (w *Worker) giveUpOnSegment(segment *manifest.Segment, cause error) bool {
+	w.mu.Lock()
+	if w.failingSegmentURL != segment.URL {
+		w.failingSegmentURL = segment.URL
+		w.failingSegmentCount = 0
+	}
+	w.failingSegmentCount++
+	if w.failingSegmentCount < maxSegmentFailures {
+		w.mu.Unlock()
+		return false
+	}
+	w.lastSegmentSequence = segment.Sequence
+	w.lastSegmentURL = segment.URL
+	w.failingSegmentURL = ""
+	w.failingSegmentCount = 0
+	w.skippedSegmentErr = cause
 	w.mu.Unlock()
 
-	// Skip if we already processed this segment.
-	// When EXT-X-MEDIA-SEQUENCE is absent, SeqNo defaults to 0 and the
-	// calculated Sequence may stay constant across polls even as the
-	// playlist slides forward. Fall back to URL comparison so that a
-	// segment with the same Sequence but a different URL is still processed.
-	if segment.Sequence < w.lastSegmentSequence {
-		w.checkSuspension(ctx)
-		if w.getState() == StateError {
-			return fmt.Errorf("webhook delivery failed")
-		}
-		return nil
+	log.Warn("giving up on persistently failing segment, treating as gap",
+		zap.Uint64("sequence", segment.Sequence),
+		zap.Error(cause),
+	)
+	w.resetContinuityOnGap()
+	return true
+}
+
+// resetContinuityOnGap resets in-progress blackout/silence counters because
+// the skipped segments cannot be assumed to be continuous with later ones.
+// Counters of an already alerted condition are kept: whether it recovered
+// during the gap is unknown, and recovery is reported on the next clean segment.
+func (w *Worker) resetContinuityOnGap() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if !w.blackoutAlertSent {
+		w.consecutiveBlack = 0
+		w.blackoutStart = nil
 	}
-	if segment.Sequence == w.lastSegmentSequence && segment.URL == w.lastSegmentURL {
-		w.checkSuspension(ctx)
-		if w.getState() == StateError {
-			return fmt.Errorf("webhook delivery failed")
-		}
-		return nil
+	if !w.silenceAlertSent {
+		w.consecutiveSilence = 0
+		w.silenceStart = nil
 	}
+}
+
+// analyzeSegment downloads and analyzes a single segment.
+func (w *Worker) analyzeSegment(ctx context.Context, segment *manifest.Segment, isRebaseline bool) error {
+	w.mu.Lock()
+	w.lastSegmentInfo = segment
+	w.mu.Unlock()
 
 	log.Debug("analyzing segment",
 		zap.Uint64("sequence", segment.Sequence),

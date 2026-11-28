@@ -28,8 +28,8 @@ data:
   GATEWAY_INTERNAL_API_KEY_SECRET_KEY: {{ .Values.existingSecrets.internalApiKeyKey | default "internal-api-key" | quote }}
   GATEWAY_WEBHOOK_SIGNING_KEY_SECRET_KEY: {{ .Values.existingSecrets.webhookSigningKeyKey | default "webhook-signing-key" | quote }}
   {{- if .Values.proxy.http }}
-  HTTP_PROXY: {{ .Values.proxy.http | quote }}
+  WORKER_HTTP_PROXY: {{ .Values.proxy.http | quote }}
   {{- end }}
   {{- if .Values.proxy.https }}
-  HTTPS_PROXY: {{ .Values.proxy.https | quote }}
+  WORKER_HTTPS_PROXY: {{ .Values.proxy.https | quote }}
   {{- end }}

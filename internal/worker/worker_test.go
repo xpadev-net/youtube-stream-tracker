@@ -2,6 +2,7 @@ package worker
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -227,13 +228,25 @@ type configurableManifestParser struct {
 	sequence uint64
 }
 
-func (c *configurableManifestParser) GetLatestSegment(ctx context.Context, manifestURL string) (*manifest.Segment, error) {
-	return &manifest.Segment{
+func (c *configurableManifestParser) GetNewSegments(ctx context.Context, manifestURL string, after *manifest.Segment, max int) (*manifest.SegmentBatch, error) {
+	return latestAsBatch(&manifest.Segment{
 		URL:       "http://example.com/segment.ts",
 		Duration:  1.0,
 		Sequence:  c.sequence,
 		MediaType: "hls",
-	}, nil
+	}, after), nil
+}
+
+// latestAsBatch mimics a playlist whose newest segment is seg: it returns seg
+// unless the caller already analyzed it.
+func latestAsBatch(seg *manifest.Segment, after *manifest.Segment) *manifest.SegmentBatch {
+	if after != nil && after.Sequence == seg.Sequence && after.URL == seg.URL {
+		return &manifest.SegmentBatch{}
+	}
+	if after != nil && seg.Sequence < after.Sequence {
+		return &manifest.SegmentBatch{}
+	}
+	return &manifest.SegmentBatch{Segments: []*manifest.Segment{seg}}
 }
 
 func (c *configurableManifestParser) IsEndList(ctx context.Context, manifestURL string) (bool, error) {
@@ -250,15 +263,15 @@ type sequenceManifestParser struct {
 	callIdx  int
 }
 
-func (s *sequenceManifestParser) GetLatestSegment(ctx context.Context, manifestURL string) (*manifest.Segment, error) {
+func (s *sequenceManifestParser) GetNewSegments(ctx context.Context, manifestURL string, after *manifest.Segment, max int) (*manifest.SegmentBatch, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.callIdx >= len(s.segments) {
-		return s.segments[len(s.segments)-1], nil
+		return latestAsBatch(s.segments[len(s.segments)-1], after), nil
 	}
 	seg := s.segments[s.callIdx]
 	s.callIdx++
-	return seg, nil
+	return latestAsBatch(seg, after), nil
 }
 
 func (s *sequenceManifestParser) IsEndList(ctx context.Context, manifestURL string) (bool, error) {
@@ -271,13 +284,13 @@ func (s *sequenceManifestParser) FetchSegment(ctx context.Context, segmentURL st
 
 type stubManifestParser struct{}
 
-func (s *stubManifestParser) GetLatestSegment(ctx context.Context, manifestURL string) (*manifest.Segment, error) {
-	return &manifest.Segment{
+func (s *stubManifestParser) GetNewSegments(ctx context.Context, manifestURL string, after *manifest.Segment, max int) (*manifest.SegmentBatch, error) {
+	return latestAsBatch(&manifest.Segment{
 		URL:       "http://example.com/segment.ts",
 		Duration:  1.0,
 		Sequence:  1,
 		MediaType: "hls",
-	}, nil
+	}, after), nil
 }
 
 func (s *stubManifestParser) IsEndList(ctx context.Context, manifestURL string) (bool, error) {
@@ -466,8 +479,8 @@ func TestStreamSuspensionAlert(t *testing.T) {
 	w.lastNewSegmentTime = time.Now().Add(-11 * time.Second)
 
 	ctx := context.Background()
-	if err := w.analyzeLatestSegment(ctx); err != nil {
-		t.Fatalf("analyzeLatestSegment returned error: %v", err)
+	if err := w.analyzeNewSegments(ctx); err != nil {
+		t.Fatalf("analyzeNewSegments returned error: %v", err)
 	}
 
 	if len(sender.calls) != 1 {
@@ -478,8 +491,8 @@ func TestStreamSuspensionAlert(t *testing.T) {
 	}
 
 	// Second call should not send again.
-	if err := w.analyzeLatestSegment(ctx); err != nil {
-		t.Fatalf("analyzeLatestSegment returned error: %v", err)
+	if err := w.analyzeNewSegments(ctx); err != nil {
+		t.Fatalf("analyzeNewSegments returned error: %v", err)
 	}
 	if len(sender.calls) != 1 {
 		t.Fatalf("expected still 1 webhook call after duplicate, got %d", len(sender.calls))
@@ -499,8 +512,8 @@ func TestStreamResumedAlert(t *testing.T) {
 	w.suspendedAlertSent = true
 
 	ctx := context.Background()
-	if err := w.analyzeLatestSegment(ctx); err != nil {
-		t.Fatalf("analyzeLatestSegment returned error: %v", err)
+	if err := w.analyzeNewSegments(ctx); err != nil {
+		t.Fatalf("analyzeNewSegments returned error: %v", err)
 	}
 
 	// Should have received stream.resumed webhook.
@@ -534,8 +547,8 @@ func TestNoFalsePositiveSuspension(t *testing.T) {
 	w.lastNewSegmentTime = time.Now().Add(-5 * time.Second)
 
 	ctx := context.Background()
-	if err := w.analyzeLatestSegment(ctx); err != nil {
-		t.Fatalf("analyzeLatestSegment returned error: %v", err)
+	if err := w.analyzeNewSegments(ctx); err != nil {
+		t.Fatalf("analyzeNewSegments returned error: %v", err)
 	}
 
 	if len(sender.calls) != 0 {
@@ -560,8 +573,8 @@ func TestNoFalseResumeOnManifestURLChange(t *testing.T) {
 	w.manifestURLChanged = true
 
 	ctx := context.Background()
-	if err := w.analyzeLatestSegment(ctx); err != nil {
-		t.Fatalf("analyzeLatestSegment returned error: %v", err)
+	if err := w.analyzeNewSegments(ctx); err != nil {
+		t.Fatalf("analyzeNewSegments returned error: %v", err)
 	}
 
 	// stream.resumed should NOT have been sent because this was a manifest URL re-baseline.
@@ -597,8 +610,8 @@ func TestGenuineResumeAfterManifestURLChange(t *testing.T) {
 	w.manifestURLChanged = false // re-baseline already cleared
 
 	ctx := context.Background()
-	if err := w.analyzeLatestSegment(ctx); err != nil {
-		t.Fatalf("analyzeLatestSegment returned error: %v", err)
+	if err := w.analyzeNewSegments(ctx); err != nil {
+		t.Fatalf("analyzeNewSegments returned error: %v", err)
 	}
 
 	// This time stream.resumed SHOULD have been sent (genuine new segment).
@@ -883,8 +896,8 @@ func TestAnalyzeLatestSegment_SameSequenceDifferentURL(t *testing.T) {
 	ctx := context.Background()
 
 	// First call: processes segA (sequence=2)
-	if err := worker.analyzeLatestSegment(ctx); err != nil {
-		t.Fatalf("first analyzeLatestSegment error: %v", err)
+	if err := worker.analyzeNewSegments(ctx); err != nil {
+		t.Fatalf("first analyzeNewSegments error: %v", err)
 	}
 	if worker.totalSegments != 1 {
 		t.Fatalf("totalSegments after first call = %d, want 1", worker.totalSegments)
@@ -894,8 +907,8 @@ func TestAnalyzeLatestSegment_SameSequenceDifferentURL(t *testing.T) {
 	}
 
 	// Second call: same sequence=2, different URL → should still process
-	if err := worker.analyzeLatestSegment(ctx); err != nil {
-		t.Fatalf("second analyzeLatestSegment error: %v", err)
+	if err := worker.analyzeNewSegments(ctx); err != nil {
+		t.Fatalf("second analyzeNewSegments error: %v", err)
 	}
 	if worker.totalSegments != 2 {
 		t.Fatalf("totalSegments after second call = %d, want 2", worker.totalSegments)
@@ -945,16 +958,16 @@ func TestAnalyzeLatestSegment_SameSequenceSameURL(t *testing.T) {
 	ctx := context.Background()
 
 	// First call: processes segA
-	if err := worker.analyzeLatestSegment(ctx); err != nil {
-		t.Fatalf("first analyzeLatestSegment error: %v", err)
+	if err := worker.analyzeNewSegments(ctx); err != nil {
+		t.Fatalf("first analyzeNewSegments error: %v", err)
 	}
 	if worker.totalSegments != 1 {
 		t.Fatalf("totalSegments after first call = %d, want 1", worker.totalSegments)
 	}
 
 	// Second call: same sequence, same URL → should be skipped
-	if err := worker.analyzeLatestSegment(ctx); err != nil {
-		t.Fatalf("second analyzeLatestSegment error: %v", err)
+	if err := worker.analyzeNewSegments(ctx); err != nil {
+		t.Fatalf("second analyzeNewSegments error: %v", err)
 	}
 	if worker.totalSegments != 1 {
 		t.Fatalf("totalSegments after second call = %d, want 1 (should be skipped)", worker.totalSegments)
@@ -1048,5 +1061,219 @@ func TestClaimMonitoringStopsOnPhaseRejected(t *testing.T) {
 	}
 	if cb.last == nil || cb.last.StreamStatus != string(model.StreamStatusLive) {
 		t.Errorf("claim must carry stream_status=live, got %+v", cb.last)
+	}
+}
+
+// windowManifestParser serves a sliding window of segments and honours the
+// "after" reference like the real parser.
+type windowManifestParser struct {
+	mu       sync.Mutex
+	segments []*manifest.Segment
+	failURL  string
+}
+
+func (p *windowManifestParser) setWindow(segs ...*manifest.Segment) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.segments = segs
+}
+
+func (p *windowManifestParser) GetNewSegments(ctx context.Context, manifestURL string, after *manifest.Segment, max int) (*manifest.SegmentBatch, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	batch := &manifest.SegmentBatch{}
+	for _, seg := range p.segments {
+		if after == nil || seg.Sequence > after.Sequence {
+			batch.Segments = append(batch.Segments, seg)
+		}
+	}
+	if after == nil && len(batch.Segments) > 1 {
+		batch.Segments = batch.Segments[len(batch.Segments)-1:]
+	}
+	if after != nil && len(batch.Segments) > 0 && batch.Segments[0].Sequence > after.Sequence+1 {
+		batch.Skipped = batch.Segments[0].Sequence - after.Sequence - 1
+	}
+	return batch, nil
+}
+
+func (p *windowManifestParser) IsEndList(ctx context.Context, manifestURL string) (bool, error) {
+	return false, nil
+}
+
+func (p *windowManifestParser) FetchSegment(ctx context.Context, segmentURL string) ([]byte, error) {
+	if p.failURL != "" && segmentURL == p.failURL {
+		return nil, fmt.Errorf("404")
+	}
+	return []byte("data"), nil
+}
+
+// blackAnalyzer reports every segment as fully black (and not silent).
+type blackAnalyzer struct {
+	stubAnalyzer
+	calls int
+}
+
+func (b *blackAnalyzer) AnalyzeSegment(ctx context.Context, segmentPath string) (*ffmpeg.AnalysisResult, error) {
+	b.calls++
+	return &ffmpeg.AnalysisResult{
+		Black:   &ffmpeg.BlackDetectResult{FullyBlack: true, BlackRatio: 1.0},
+		Silence: &ffmpeg.SilenceDetectResult{},
+	}, nil
+}
+
+func testSegment(seq uint64, dur float64) *manifest.Segment {
+	return &manifest.Segment{
+		URL:       fmt.Sprintf("http://example.com/seg%d.ts", seq),
+		Duration:  dur,
+		Sequence:  seq,
+		MediaType: "hls",
+	}
+}
+
+func TestAnalyzeNewSegments_AnalyzesAllNewSegmentsInOneCycle(t *testing.T) {
+	cfg := newTestWorkerConfig()
+	cfg.BlackoutThreshold = 6 * time.Second
+	parser := &windowManifestParser{}
+	analyzer := &blackAnalyzer{}
+	sender := &captureWebhookSender{}
+	w := NewWorkerWithDeps(cfg, &stubYtDlpClient{}, parser, analyzer, sender, &spyCallbackClient{})
+	w.currentManifestURL = "https://example.com/manifest.m3u8"
+	ctx := context.Background()
+
+	// First cycle baselines on the latest segment only.
+	parser.setWindow(testSegment(1, 2), testSegment(2, 2), testSegment(3, 2))
+	if err := w.analyzeNewSegments(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if analyzer.calls != 1 || w.lastSegmentSequence != 3 {
+		t.Fatalf("baseline: calls=%d lastSeq=%d, want 1 and 3", analyzer.calls, w.lastSegmentSequence)
+	}
+
+	// Three new 2s black segments appear within one interval: 2+2+2 >= 6 (+2 baseline).
+	parser.setWindow(testSegment(3, 2), testSegment(4, 2), testSegment(5, 2), testSegment(6, 2))
+	if err := w.analyzeNewSegments(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if analyzer.calls != 4 {
+		t.Fatalf("analyzer calls = %d, want 4", analyzer.calls)
+	}
+	if w.lastSegmentSequence != 6 {
+		t.Fatalf("lastSegmentSequence = %d, want 6", w.lastSegmentSequence)
+	}
+	if len(sender.calls) != 1 || sender.calls[0].EventType != webhook.EventAlertBlackout {
+		t.Fatalf("expected one blackout alert, got %+v", sender.calls)
+	}
+	if dur := sender.calls[0].Data["duration_sec"].(float64); dur != 6.0 {
+		t.Fatalf("duration_sec = %v, want 6 (alert fires as soon as threshold is reached)", dur)
+	}
+}
+
+func TestAnalyzeNewSegments_GapResetsContinuity(t *testing.T) {
+	cfg := newTestWorkerConfig()
+	cfg.BlackoutThreshold = 3 * time.Second
+	parser := &windowManifestParser{}
+	analyzer := &blackAnalyzer{}
+	sender := &captureWebhookSender{}
+	w := NewWorkerWithDeps(cfg, &stubYtDlpClient{}, parser, analyzer, sender, &spyCallbackClient{})
+	w.currentManifestURL = "https://example.com/manifest.m3u8"
+	ctx := context.Background()
+
+	parser.setWindow(testSegment(1, 2))
+	if err := w.analyzeNewSegments(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if w.consecutiveBlack != 2 {
+		t.Fatalf("consecutiveBlack = %v, want 2", w.consecutiveBlack)
+	}
+
+	// Segments 2-4 slid out of the window unanalyzed; the next one is seq 5.
+	parser.setWindow(testSegment(5, 2))
+	if err := w.analyzeNewSegments(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if w.consecutiveBlack != 2 {
+		t.Fatalf("consecutiveBlack = %v, want 2 (reset by gap, not 4)", w.consecutiveBlack)
+	}
+	if len(sender.calls) != 0 {
+		t.Fatalf("expected no alert across a gap, got %+v", sender.calls)
+	}
+
+	// Contiguous continuation reaches the threshold.
+	parser.setWindow(testSegment(5, 2), testSegment(6, 2))
+	if err := w.analyzeNewSegments(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if len(sender.calls) != 1 || sender.calls[0].EventType != webhook.EventAlertBlackout {
+		t.Fatalf("expected blackout alert after contiguous segments, got %+v", sender.calls)
+	}
+}
+
+func TestAnalyzeNewSegments_SkipsPersistentlyFailingSegment(t *testing.T) {
+	cfg := newTestWorkerConfig()
+	cfg.BlackoutThreshold = 60 * time.Second
+	parser := &windowManifestParser{}
+	analyzer := &blackAnalyzer{}
+	w := NewWorkerWithDeps(cfg, &stubYtDlpClient{}, parser, analyzer, &captureWebhookSender{}, &spyCallbackClient{})
+	w.currentManifestURL = "https://example.com/manifest.m3u8"
+	ctx := context.Background()
+
+	parser.setWindow(testSegment(1, 2))
+	if err := w.analyzeNewSegments(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	parser.failURL = testSegment(2, 2).URL
+	parser.setWindow(testSegment(1, 2), testSegment(2, 2), testSegment(3, 2))
+	for i := 1; i < maxSegmentFailures; i++ {
+		if err := w.analyzeNewSegments(ctx); err == nil {
+			t.Fatalf("attempt %d: expected error", i)
+		}
+		if w.lastSegmentSequence != 1 {
+			t.Fatalf("position advanced too early: %d", w.lastSegmentSequence)
+		}
+	}
+	// Final failure: gap recorded, newer segment 3 analyzed in the same cycle.
+	if err := w.analyzeNewSegments(ctx); err != nil {
+		t.Fatalf("expected failing segment to be skipped, got %v", err)
+	}
+	if w.lastSegmentSequence != 3 {
+		t.Fatalf("lastSegmentSequence = %d, want 3", w.lastSegmentSequence)
+	}
+	if w.consecutiveBlack != 2 {
+		t.Fatalf("consecutiveBlack = %v, want 2 (reset by gap)", w.consecutiveBlack)
+	}
+	// Skipped as the newest segment: error state must persist until a success.
+	parser.setWindow(testSegment(3, 2), testSegment(4, 2))
+	parser.failURL = testSegment(4, 2).URL
+	for i := 0; i < maxSegmentFailures; i++ {
+		_ = w.analyzeNewSegments(ctx)
+	}
+	if err := w.analyzeNewSegments(ctx); err == nil {
+		t.Fatal("expected error to persist after the last segment was skipped")
+	}
+	parser.failURL = ""
+	parser.setWindow(testSegment(3, 2), testSegment(4, 2), testSegment(5, 2))
+	if err := w.analyzeNewSegments(ctx); err != nil {
+		t.Fatalf("expected recovery after successful analysis, got %v", err)
+	}
+}
+
+func TestAnalyzeNewSegments_StopsBatchOnWebhookFailure(t *testing.T) {
+	cfg := newTestWorkerConfig()
+	cfg.BlackoutThreshold = 1 * time.Second
+	parser := &windowManifestParser{}
+	analyzer := &blackAnalyzer{}
+	sender := &failingWebhookSender{}
+	w := NewWorkerWithDeps(cfg, &stubYtDlpClient{}, parser, analyzer, sender, &spyCallbackClient{})
+	w.currentManifestURL = "https://example.com/manifest.m3u8"
+	w.lastSegmentSequence = 0
+	w.lastSegmentURL = "http://example.com/seg0.ts"
+
+	parser.setWindow(testSegment(1, 2), testSegment(2, 2), testSegment(3, 2))
+	if err := w.analyzeNewSegments(context.Background()); err == nil {
+		t.Fatal("expected webhook delivery error")
+	}
+	if analyzer.calls != 1 {
+		t.Fatalf("analyzer calls = %d, want 1 (batch must stop after failure)", analyzer.calls)
 	}
 }

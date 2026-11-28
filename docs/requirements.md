@@ -1347,7 +1347,7 @@ stream-monitor/
 | `INTERNAL_API_KEY`           | Worker → Gateway内部通信用キー                    | ○    |
 | `LOG_LEVEL`                  | ログレベル（debug/info/warn/error）               | -    |
 | `MAX_MONITORS`               | 最大同時監視数（デフォルト: 50）                  | -    |
-| `HTTP_PROXY` / `HTTPS_PROXY` | `yt-dlp` 使用時のプロキシ設定（IPブロック回避用） | -    |
+| `HTTP_PROXY` / `HTTPS_PROXY` | Worker 用: `yt-dlp` 使用時のプロキシ設定（IPブロック回避用）。Gateway は `WORKER_HTTP_PROXY` / `WORKER_HTTPS_PROXY` で受け取り Worker Pod に注入する（Gateway 自身の k8s API 通信には使われない） | -    |
 | `GATEWAY_RECONCILE_TIMEOUT`  | 起動時再整合のタイムアウト（デフォルト: 30秒）    | -    |
 | `SCHEDULE_LEAD_TIME`         | `scheduled_start_time` の何前に予約へ Worker Pod を作成するか（Go duration、デフォルト: 10m） | -    |
 
