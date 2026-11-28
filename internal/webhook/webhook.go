@@ -150,6 +150,16 @@ func (s *Sender) sendWithRetries(ctx context.Context, webhookURL string, payload
 		)
 
 		result.Error = errMsg
+
+		// Permanent client errors will not succeed on retry.
+		if err == nil && !isRetryableStatus(statusCode) {
+			log.Error("webhook delivery failed with non-retryable status",
+				zap.String("url", webhookURL),
+				zap.String("event_type", string(payload.EventType)),
+				zap.Int("status_code", statusCode),
+			)
+			return result
+		}
 	}
 
 	log.Error("webhook delivery failed after all retries",
@@ -161,6 +171,19 @@ func (s *Sender) sendWithRetries(ctx context.Context, webhookURL string, payload
 
 	return result
 }
+
+// isRetryableStatus reports whether a non-2xx response is worth retrying.
+// 4xx responses are permanent except 408 (timeout) and 429 (rate limited);
+// 3xx/1xx are unexpected and treated as permanent as well.
+func isRetryableStatus(code int) bool {
+	if code >= 500 {
+		return true
+	}
+	return code == http.StatusRequestTimeout || code == http.StatusTooManyRequests
+}
+
+// maxDrainBytes bounds how much of a response body is read for connection reuse.
+const maxDrainBytes = 64 << 10
 
 func retryDelay(attempt int) time.Duration {
 	if attempt <= 1 {
@@ -199,7 +222,7 @@ func (s *Sender) sendOnce(ctx context.Context, webhookURL string, body []byte) (
 	defer resp.Body.Close()
 
 	// Read and discard body to allow connection reuse
-	_, _ = io.Copy(io.Discard, resp.Body)
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxDrainBytes))
 
 	return resp.StatusCode, nil
 }

@@ -89,8 +89,71 @@ func NewSafeHTTPClientWithPrivate(timeout time.Duration, allowPrivate bool) *htt
 	return &http.Client{Transport: transport, Timeout: timeout}
 }
 
+// blockedNets lists address ranges that must never be reachable from outbound
+// requests, in addition to what net.IP's helper methods already classify.
+var blockedNets = mustParseCIDRs(
+	// IPv4
+	"0.0.0.0/8",       // "this" network
+	"100.64.0.0/10",   // CGNAT (RFC 6598)
+	"192.0.0.0/24",    // IETF protocol assignments
+	"192.0.2.0/24",    // TEST-NET-1
+	"198.18.0.0/15",   // benchmarking
+	"198.51.100.0/24", // TEST-NET-2
+	"203.0.113.0/24",  // TEST-NET-3
+	"240.0.0.0/4",     // reserved + broadcast
+	// IPv6
+	"::/128",         // unspecified
+	"100::/64",       // discard-only
+	"2001::/32",      // Teredo
+	"2001:db8::/32",  // documentation
+	"2002::/16",      // 6to4
+	"64:ff9b:1::/48", // local-use NAT64 (RFC 8215), layout unknown
+	"fc00::/7",       // unique local
+	"fe80::/10",      // link local
+	"ff00::/8",       // multicast
+)
+
+// nat64WellKnown embeds an IPv4 address in the last 32 bits (RFC 6052 /96 layout).
+// The local-use prefix 64:ff9b:1::/48 (RFC 8215) may use other embedding layouts,
+// so it is blocked outright via blockedNets instead of being decoded.
+var nat64WellKnown = mustParseCIDRs("64:ff9b::/96")[0]
+
+func mustParseCIDRs(cidrs ...string) []*net.IPNet {
+	nets := make([]*net.IPNet, 0, len(cidrs))
+	for _, c := range cidrs {
+		_, n, err := net.ParseCIDR(c)
+		if err != nil {
+			panic(err)
+		}
+		nets = append(nets, n)
+	}
+	return nets
+}
+
 func isPrivateIP(ip net.IP) bool {
 	if ip == nil {
+		return true
+	}
+	// Normalize IPv4-mapped IPv6 (::ffff:a.b.c.d) to plain IPv4.
+	if v4 := ip.To4(); v4 != nil {
+		ip = v4
+	} else if len(ip) == net.IPv6len {
+		// NAT64: judge by the embedded IPv4 address.
+		if nat64WellKnown.Contains(ip) {
+			return isPrivateIP(net.IP(ip[12:16]))
+		}
+		// IPv4-compatible (::a.b.c.d, deprecated): judge by the embedded address.
+		allZero := true
+		for _, b := range ip[:12] {
+			if b != 0 {
+				allZero = false
+				break
+			}
+		}
+		if allZero {
+			return true
+		}
+	} else {
 		return true
 	}
 	if !ip.IsGlobalUnicast() {
@@ -98,6 +161,11 @@ func isPrivateIP(ip net.IP) bool {
 	}
 	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalMulticast() || ip.IsLinkLocalUnicast() || ip.IsMulticast() || ip.IsUnspecified() {
 		return true
+	}
+	for _, n := range blockedNets {
+		if n.Contains(ip) {
+			return true
+		}
 	}
 	return false
 }

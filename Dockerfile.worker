@@ -17,7 +17,7 @@ COPY . .
 RUN CGO_ENABLED=0 GOOS=linux go build -o /worker ./cmd/worker
 
 # Runtime stage
-FROM alpine:3.19
+FROM alpine:3.22
 
 RUN apk add --no-cache \
     ca-certificates \
@@ -26,18 +26,21 @@ RUN apk add --no-cache \
     python3 \
     py3-pip
 
-# Install yt-dlp
-RUN pip3 install --break-system-packages yt-dlp
-
-# Install streamlink
-RUN pip3 install --break-system-packages streamlink
+# Pinned for reproducible builds; override with --build-arg to upgrade.
+ARG YT_DLP_VERSION=2025.11.12
+ARG STREAMLINK_VERSION=8.0.0
+RUN pip3 install --no-cache-dir --break-system-packages \
+    "yt-dlp==${YT_DLP_VERSION}" "streamlink==${STREAMLINK_VERSION}"
 
 WORKDIR /app
 
 COPY --from=builder /worker /app/worker
 
 # Create temp directory for segments
-RUN mkdir -p /tmp/segments
+RUN mkdir -p /tmp/segments /tmp/worker && chown 1000:1000 /tmp/segments /tmp/worker
+
+# Matches the Pod securityContext (runAsUser/runAsGroup 1000)
+USER 1000:1000
 
 EXPOSE 8081
 

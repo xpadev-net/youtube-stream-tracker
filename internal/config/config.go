@@ -3,8 +3,11 @@ package config
 import (
 	"encoding/json"
 	"fmt"
+	"math"
+	"net"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/xpadev-net/youtube-stream-tracker/internal/model"
@@ -26,10 +29,16 @@ type GatewayConfig struct {
 	ReconcileWebhookURL               string
 
 	// Kubernetes
-	PodName           string
-	Namespace         string
-	WorkerImage       string
-	WorkerImageTag    string
+	PodName        string
+	Namespace      string
+	WorkerImage    string
+	WorkerImageTag string
+	// WorkerHTTPProxy / WorkerHTTPSProxy are injected into worker Pods as
+	// HTTP_PROXY / HTTPS_PROXY (used by yt-dlp/streamlink). They are
+	// deliberately NOT the gateway's own HTTP_PROXY/HTTPS_PROXY so that the
+	// gateway's Kubernetes API traffic is never routed through the proxy.
+	WorkerHTTPProxy   string
+	WorkerHTTPSProxy  string
 	InCluster         bool
 	KubeConfigPath    string
 	MaxMonitors       int
@@ -41,9 +50,15 @@ type GatewayConfig struct {
 	ScheduleLeadTime time.Duration
 
 	// Timeouts
-	ReadTimeout     time.Duration
-	WriteTimeout    time.Duration
-	ShutdownTimeout time.Duration
+	ReadTimeout       time.Duration
+	ReadHeaderTimeout time.Duration
+	WriteTimeout      time.Duration
+	ShutdownTimeout   time.Duration
+
+	// TrustedProxies lists the IPs/CIDRs of reverse proxies whose
+	// X-Forwarded-For header is trusted. Empty (the default) trusts no proxy,
+	// so the client IP is always the TCP peer address.
+	TrustedProxies []string
 }
 
 // WorkerConfig holds configuration for the Worker.
@@ -91,10 +106,12 @@ type WorkerConfig struct {
 }
 
 // LoadGatewayConfig loads the gateway configuration from environment variables.
+// Unset or empty variables fall back to defaults; malformed or out-of-range
+// values are reported as errors naming the variable.
 func LoadGatewayConfig() (*GatewayConfig, error) {
-	reconcileTimeout := getEnvDurationWithFallback("GATEWAY_RECONCILE_TIMEOUT", "RECONCILE_TIMEOUT", 30*time.Second)
+	var l envLoader
 	cfg := &GatewayConfig{
-		Port:                              getEnvInt("PORT", 8080),
+		Port:                              l.intRange("PORT", 8080, 1, 65535),
 		Environment:                       getEnv("ENVIRONMENT", "development"),
 		APIKey:                            getEnv("API_KEY", ""),
 		InternalAPIKey:                    getEnv("INTERNAL_API_KEY", ""),
@@ -107,26 +124,35 @@ func LoadGatewayConfig() (*GatewayConfig, error) {
 		Namespace:                         getEnv("NAMESPACE", "default"),
 		WorkerImage:                       getEnv("WORKER_IMAGE", "stream-monitor-worker"),
 		WorkerImageTag:                    getEnv("WORKER_IMAGE_TAG", "latest"),
-		InCluster:                         getEnvBool("IN_CLUSTER", false),
+		WorkerHTTPProxy:                   getEnv("WORKER_HTTP_PROXY", ""),
+		WorkerHTTPSProxy:                  getEnv("WORKER_HTTPS_PROXY", ""),
+		InCluster:                         l.boolean("IN_CLUSTER", false),
 		KubeConfigPath:                    getEnv("KUBECONFIG", ""),
-		MaxMonitors:                       getEnvInt("MAX_MONITORS", 50),
-		ReconcileOnBoot:                   getEnvBool("RECONCILE_ON_BOOT", true),
-		ReconcileTimeout:                  reconcileTimeout,
-		ReconcileInterval:                 getEnvDuration("RECONCILE_INTERVAL", 5*time.Minute),
-		ScheduleLeadTime:                  getEnvDuration("SCHEDULE_LEAD_TIME", 10*time.Minute),
-		ReadTimeout:                       getEnvDuration("READ_TIMEOUT", 30*time.Second),
-		WriteTimeout:                      getEnvDuration("WRITE_TIMEOUT", 30*time.Second),
-		ShutdownTimeout:                   getEnvDuration("SHUTDOWN_TIMEOUT", 30*time.Second),
+		MaxMonitors:                       l.intRange("MAX_MONITORS", 50, 1, math.MaxInt32),
+		ReconcileOnBoot:                   l.boolean("RECONCILE_ON_BOOT", true),
+		ReconcileTimeout:                  l.durationFallback([]string{"GATEWAY_RECONCILE_TIMEOUT", "RECONCILE_TIMEOUT"}, 30*time.Second, 0),
+		// 0 disables periodic reconciliation.
+		ReconcileInterval: l.duration("RECONCILE_INTERVAL", 5*time.Minute, 0),
+		ScheduleLeadTime:  l.duration("SCHEDULE_LEAD_TIME", 10*time.Minute, 0),
+		// 0 means "no timeout" for the HTTP server timeouts.
+		ReadTimeout:       l.duration("READ_TIMEOUT", 30*time.Second, 0),
+		ReadHeaderTimeout: l.duration("READ_HEADER_TIMEOUT", 10*time.Second, 0),
+		WriteTimeout:      l.duration("WRITE_TIMEOUT", 30*time.Second, 0),
+		ShutdownTimeout:   l.duration("SHUTDOWN_TIMEOUT", 30*time.Second, 0),
+		TrustedProxies:    l.trustedProxies("TRUSTED_PROXIES"),
 	}
 
 	if cfg.APIKey == "" {
-		return nil, fmt.Errorf("API_KEY is required")
+		l.errs = append(l.errs, "API_KEY is required")
 	}
 	if cfg.InternalAPIKey == "" {
-		return nil, fmt.Errorf("INTERNAL_API_KEY is required")
+		l.errs = append(l.errs, "INTERNAL_API_KEY is required")
 	}
 	if cfg.WebhookSigningKey == "" {
-		return nil, fmt.Errorf("WEBHOOK_SIGNING_KEY is required")
+		l.errs = append(l.errs, "WEBHOOK_SIGNING_KEY is required")
+	}
+	if err := l.err(); err != nil {
+		return nil, err
 	}
 
 	return cfg, nil
@@ -134,7 +160,7 @@ func LoadGatewayConfig() (*GatewayConfig, error) {
 
 // LoadWorkerConfig loads the worker configuration from environment variables.
 func LoadWorkerConfig() (*WorkerConfig, error) {
-	segmentMaxBytes := getEnvInt64("SEGMENT_MAX_BYTES", 10*1024*1024)
+	var l envLoader
 	cfg := &WorkerConfig{
 		MonitorID:                  getEnv("MONITOR_ID", ""),
 		StreamURL:                  getEnv("STREAM_URL", ""),
@@ -148,17 +174,21 @@ func LoadWorkerConfig() (*WorkerConfig, error) {
 		FFprobePath:                getEnv("FFPROBE_PATH", "ffprobe"),
 		YtDlpPath:                  getEnv("YTDLP_PATH", "yt-dlp"),
 		StreamlinkPath:             getEnv("STREAMLINK_PATH", "streamlink"),
-		WaitingModeInitialInterval: getEnvDuration("WAITING_MODE_INITIAL_INTERVAL", 30*time.Second),
-		WaitingModeDelayedInterval: getEnvDuration("WAITING_MODE_DELAYED_INTERVAL", 10*time.Second),
-		ManifestFetchTimeout:       getEnvDuration("MANIFEST_FETCH_TIMEOUT", 10*time.Second),
-		ManifestRefreshInterval:    getEnvDuration("MANIFEST_REFRESH_INTERVAL", 30*time.Second),
-		SegmentFetchTimeout:        getEnvDuration("SEGMENT_FETCH_TIMEOUT", 30*time.Second),
-		SegmentMaxBytes:            segmentMaxBytes,
-		AnalysisInterval:           getEnvDuration("ANALYSIS_INTERVAL", 10*time.Second),
-		BlackoutThreshold:          getEnvDuration("BLACKOUT_THRESHOLD", 5*time.Second),
-		SilenceThreshold:           getEnvDuration("SILENCE_THRESHOLD", 5*time.Second),
+		WaitingModeInitialInterval: l.duration("WAITING_MODE_INITIAL_INTERVAL", 30*time.Second, 1),
+		WaitingModeDelayedInterval: l.duration("WAITING_MODE_DELAYED_INTERVAL", 10*time.Second, 1),
+		ManifestFetchTimeout:       l.duration("MANIFEST_FETCH_TIMEOUT", 10*time.Second, 1),
+		ManifestRefreshInterval:    l.duration("MANIFEST_REFRESH_INTERVAL", 30*time.Second, 1),
+		SegmentFetchTimeout:        l.duration("SEGMENT_FETCH_TIMEOUT", 30*time.Second, 1),
+		SegmentMaxBytes:            l.int64Min("SEGMENT_MAX_BYTES", 10*1024*1024, 1),
+		AnalysisInterval:           l.duration("ANALYSIS_INTERVAL", 10*time.Second, 1),
+		BlackoutThreshold:          l.duration("BLACKOUT_THRESHOLD", 5*time.Second, 1),
+		SilenceThreshold:           l.duration("SILENCE_THRESHOLD", 5*time.Second, 1),
 		SilenceDBThreshold:         model.DefaultMonitorConfig().SilenceDBThreshold,
-		DelayThreshold:             getEnvDuration("DELAY_THRESHOLD", 300*time.Second),
+		DelayThreshold:             l.duration("DELAY_THRESHOLD", 300*time.Second, 1),
+	}
+
+	if err := l.err(); err != nil {
+		return nil, err
 	}
 
 	if configJSON := os.Getenv("CONFIG_JSON"); configJSON != "" {
@@ -220,59 +250,128 @@ func LoadWorkerConfig() (*WorkerConfig, error) {
 	return cfg, nil
 }
 
+// envLoader parses environment variables and collects every problem so that
+// a misconfiguration is reported in one go, naming each offending variable.
+type envLoader struct {
+	errs []string
+}
+
+func (l *envLoader) err() error {
+	if len(l.errs) == 0 {
+		return nil
+	}
+	return fmt.Errorf("invalid configuration: %s", strings.Join(l.errs, "; "))
+}
+
+func (l *envLoader) fail(format string, args ...any) {
+	l.errs = append(l.errs, fmt.Sprintf(format, args...))
+}
+
+// intRange reads an integer in [min, max]. Empty means defaultValue.
+func (l *envLoader) intRange(key string, defaultValue, min, max int) int {
+	v := os.Getenv(key)
+	if v == "" {
+		return defaultValue
+	}
+	i, err := strconv.Atoi(v)
+	if err != nil {
+		l.fail("%s must be an integer, got %q", key, v)
+		return defaultValue
+	}
+	if i < min || i > max {
+		l.fail("%s must be between %d and %d, got %d", key, min, max, i)
+		return defaultValue
+	}
+	return i
+}
+
+// int64Min reads an int64 that must be >= min. Empty means defaultValue.
+func (l *envLoader) int64Min(key string, defaultValue, min int64) int64 {
+	v := os.Getenv(key)
+	if v == "" {
+		return defaultValue
+	}
+	i, err := strconv.ParseInt(v, 10, 64)
+	if err != nil {
+		l.fail("%s must be an integer, got %q", key, v)
+		return defaultValue
+	}
+	if i < min {
+		l.fail("%s must be >= %d, got %d", key, min, i)
+		return defaultValue
+	}
+	return i
+}
+
+func (l *envLoader) boolean(key string, defaultValue bool) bool {
+	v := os.Getenv(key)
+	if v == "" {
+		return defaultValue
+	}
+	b, err := strconv.ParseBool(v)
+	if err != nil {
+		l.fail("%s must be a boolean (true/false), got %q", key, v)
+		return defaultValue
+	}
+	return b
+}
+
+// duration reads a Go duration (e.g. "30s", "5m") that must be >= min.
+// A bare number without a unit is rejected, except "0".
+func (l *envLoader) duration(key string, defaultValue, min time.Duration) time.Duration {
+	return l.durationFallback([]string{key}, defaultValue, min)
+}
+
+// durationFallback uses the first key in keys that is set.
+func (l *envLoader) durationFallback(keys []string, defaultValue, min time.Duration) time.Duration {
+	for _, key := range keys {
+		v := os.Getenv(key)
+		if v == "" {
+			continue
+		}
+		d, err := time.ParseDuration(v)
+		if err != nil {
+			l.fail("%s must be a duration with a unit (e.g. \"30s\", \"5m\"), got %q", key, v)
+			return defaultValue
+		}
+		if d < min {
+			l.fail("%s must be >= %s, got %s", key, min, d)
+			return defaultValue
+		}
+		return d
+	}
+	return defaultValue
+}
+
+// trustedProxies parses a comma-separated list of IPs and CIDRs.
+func (l *envLoader) trustedProxies(key string) []string {
+	v := os.Getenv(key)
+	if strings.TrimSpace(v) == "" {
+		return nil
+	}
+	var out []string
+	for _, part := range strings.Split(v, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		if strings.Contains(part, "/") {
+			if _, _, err := net.ParseCIDR(part); err != nil {
+				l.fail("%s contains invalid CIDR %q", key, part)
+				continue
+			}
+		} else if net.ParseIP(part) == nil {
+			l.fail("%s contains invalid IP %q", key, part)
+			continue
+		}
+		out = append(out, part)
+	}
+	return out
+}
+
 func getEnv(key, defaultValue string) string {
 	if v := os.Getenv(key); v != "" {
 		return v
-	}
-	return defaultValue
-}
-
-func getEnvInt(key string, defaultValue int) int {
-	if v := os.Getenv(key); v != "" {
-		if i, err := strconv.Atoi(v); err == nil {
-			return i
-		}
-	}
-	return defaultValue
-}
-
-func getEnvInt64(key string, defaultValue int64) int64 {
-	if v := os.Getenv(key); v != "" {
-		if i, err := strconv.ParseInt(v, 10, 64); err == nil {
-			return i
-		}
-	}
-	return defaultValue
-}
-
-func getEnvBool(key string, defaultValue bool) bool {
-	if v := os.Getenv(key); v != "" {
-		if b, err := strconv.ParseBool(v); err == nil {
-			return b
-		}
-	}
-	return defaultValue
-}
-
-func getEnvDuration(key string, defaultValue time.Duration) time.Duration {
-	if v := os.Getenv(key); v != "" {
-		if d, err := time.ParseDuration(v); err == nil {
-			return d
-		}
-	}
-	return defaultValue
-}
-
-func getEnvDurationWithFallback(primaryKey, fallbackKey string, defaultValue time.Duration) time.Duration {
-	if v := os.Getenv(primaryKey); v != "" {
-		if d, err := time.ParseDuration(v); err == nil {
-			return d
-		}
-	}
-	if v := os.Getenv(fallbackKey); v != "" {
-		if d, err := time.ParseDuration(v); err == nil {
-			return d
-		}
 	}
 	return defaultValue
 }

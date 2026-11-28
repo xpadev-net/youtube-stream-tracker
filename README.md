@@ -61,6 +61,8 @@ Webhook 仕様
 - Gateway 側必須環境変数: `API_KEY`, `INTERNAL_API_KEY`, `WEBHOOK_SIGNING_KEY` (`internal/config/config.go` を参照)
 - Worker 側必須環境変数: `MONITOR_ID`, `STREAM_URL`, `CALLBACK_URL`（`internal/config/config.go` を参照）
 - Gateway の予約関連: `SCHEDULE_LEAD_TIME`（予約を Pod 化するリード時間、Go duration、既定 `10m`、Helm では `monitoring.scheduleLeadTime`）、`RECONCILE_INTERVAL`（定期再整合の間隔、既定 `5m`。`RECONCILE_INTERVAL=0` で定期再整合を無効にすると、期限切れ予約の自動停止は起動時の再整合でのみ行われます。予約の昇格チェックは `RECONCILE_INTERVAL`（0 以下なら 1 分）を `SCHEDULE_LEAD_TIME/2` で頭打ちにし、最小 1 秒とした間隔で動作）、`GATEWAY_RECONCILE_TIMEOUT` / `RECONCILE_TIMEOUT`（`scheduled_end_time` 超過の許容時間を兼ねる）
+- Gateway の HTTP/ネットワーク: `TRUSTED_PROXIES`（`X-Forwarded-For` を信頼するリバースプロキシの IP/CIDR のカンマ区切り。既定は空 = 誰も信頼せず、クライアント IP は TCP 接続元。Ingress 配下では設定しないとレート制限が全クライアントで共有されます。Helm では `gateway.trustedProxies`）、`READ_HEADER_TIMEOUT`（リクエストヘッダ読み取りタイムアウト、既定 `10s`。Slowloris 対策）、`READ_TIMEOUT` / `WRITE_TIMEOUT` / `SHUTDOWN_TIMEOUT`（既定 `30s`）
+- 環境変数の検証: 不正な値（`MAX_MONITORS=abc`、単位なしの duration `RECONCILE_INTERVAL=5`、範囲外の値など）は黙って既定値にせず、変数名付きのエラーで起動に失敗します。空文字／未設定は既定値です。Duration は `30s` / `5m` のように単位付き（`0` のみ単位なし可）で指定し、`MAX_MONITORS` と `PORT` は正の値、各 duration は 0 以上（Worker の間隔系は正の値）が必要です。
 - FFmpeg/yt-dlp 等の外部実行バイナリは環境変数でパスを指定できます（デフォルトは `ffmpeg`, `ffprobe`, `yt-dlp`, `streamlink`）
 
 開発者向け
@@ -72,3 +74,11 @@ Webhook 仕様
 運用/デプロイ
 - Kubernetes 環境での実行を想定しており、`internal/k8s` にリコンシリエータと Pod 作成ロジックがあります。`helm/` ディレクトリには Helm チャートの雛形が含まれています。
 - コンテナイメージは `Dockerfile.gateway`, `Dockerfile.worker` などで定義済みです。
+
+## セキュリティ硬化 (Pod / Docker / Helm)
+
+- Worker Pod: `automountServiceAccountToken: false`、`seccompProfile: RuntimeDefault`、非 root (UID 1000)、読み取り専用ルート FS、capabilities 全 drop、`ephemeral-storage` の request/limit を設定します。
+- Gateway Deployment: 非 root (UID 65532)、`seccompProfile: RuntimeDefault`、読み取り専用ルート FS、capabilities 全 drop。Gateway / webhook-demo / worker の各 Dockerfile も非 root で動作します。
+- Dockerfile: ベースは `alpine:3.22`。worker の yt-dlp / streamlink は `--build-arg YT_DLP_VERSION=... STREAMLINK_VERSION=...` でバージョン固定されています。`.dockerignore` で `.git` / `docs` 等をビルドコンテキストから除外しています。
+- RBAC: 実際に使わない `secrets get` と `pods/log` を削除しました。
+- NetworkPolicy (任意): `networkPolicy.enabled=true` で worker Pod の ingress を全拒否し、egress を DNS / gateway (8080) / 公開インターネット (80, 443。プライベート・リンクローカル帯は除外) に限定します。除外 CIDR は `networkPolicy.extraExceptCidrs`、DNS の場所は `networkPolicy.dnsNamespace` / `dnsPodLabels` で調整できます。NetworkPolicy を強制する CNI が必要です。プロキシ経由で外部へ出す場合はプロキシ宛ての許可を別途追加してください。
