@@ -530,7 +530,18 @@ func TestPatchMonitorOnlyScheduled(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		return id
+		// PatchMonitor merges config from the informer cache, which lags the
+		// live write; wait until the monitor is visible there.
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			if m, err := repo.GetByID(ctx, id); err == nil && m.Status == phase {
+				return id
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("monitor %s never reached phase %s in cache", id, phase)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
 	}
 	body := `{"config":{"check_interval_sec":30}}`
 
