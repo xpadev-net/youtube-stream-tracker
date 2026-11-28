@@ -59,6 +59,11 @@ func toMonitor(sm *v1alpha1.StreamMonitor) *model.Monitor {
 		m.Config.ScheduledStartTime = &t
 	}
 
+	if sm.Spec.ScheduledEndTime != nil {
+		t := sm.Spec.ScheduledEndTime.Time
+		m.Config.ScheduledEndTime = &t
+	}
+
 	if sm.Spec.Metadata != nil && len(sm.Spec.Metadata.Raw) > 0 {
 		m.Metadata = json.RawMessage(sm.Spec.Metadata.Raw)
 	}

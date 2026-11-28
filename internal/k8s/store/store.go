@@ -245,6 +245,7 @@ func StreamMonitorSpecFromConfig(streamURL, callbackURL string, cfg model.Monito
 		StartDelayToleranceSec: cfg.StartDelayToleranceSec,
 	}
 	spec.ScheduledStartTime = metav1TimePtr(cfg.ScheduledStartTime)
+	spec.ScheduledEndTime = metav1TimePtr(cfg.ScheduledEndTime)
 	return spec
 }
 
@@ -562,10 +563,40 @@ func (s *Store) GetActiveMonitors(ctx context.Context) ([]*model.Monitor, error)
 	return monitors, nil
 }
 
-// CountActiveMonitors returns the count of active monitors.
+// ListScheduled returns all monitors in the "scheduled" phase (reservations
+// that have no worker Pod yet) from the informer's local cache, oldest first.
+// It is deliberately separate from GetActiveMonitors: the reconciler's
+// missing-Pod pass iterates GetActiveMonitors and must not try to create or
+// flag Pods for reservations.
+func (s *Store) ListScheduled(ctx context.Context) ([]*model.Monitor, error) {
+	objs, err := s.informer.GetIndexer().ByIndex(indexPhase, string(model.StatusScheduled))
+	if err != nil {
+		return nil, fmt.Errorf("list scheduled: %w", err)
+	}
+	monitors := make([]*model.Monitor, 0, len(objs))
+	for _, obj := range objs {
+		u, ok := obj.(*unstructured.Unstructured)
+		if !ok {
+			continue
+		}
+		sm, err := fromUnstructured(u)
+		if err != nil {
+			continue
+		}
+		monitors = append(monitors, toMonitor(sm))
+	}
+	sort.Slice(monitors, func(i, j int) bool {
+		return monitors[i].CreatedAt.Before(monitors[j].CreatedAt)
+	})
+	return monitors, nil
+}
+
+// CountActiveMonitors returns the count of active monitors, including
+// "scheduled" reservations (see model.MonitorStatus.IsActive) even though
+// GetActiveMonitors deliberately excludes them.
 func (s *Store) CountActiveMonitors(ctx context.Context) (int, error) {
 	count := 0
-	for _, status := range []model.MonitorStatus{model.StatusInitializing, model.StatusWaiting, model.StatusMonitoring} {
+	for _, status := range []model.MonitorStatus{model.StatusInitializing, model.StatusWaiting, model.StatusMonitoring, model.StatusScheduled} {
 		objs, err := s.informer.GetIndexer().ByIndex(indexPhase, string(status))
 		if err != nil {
 			return 0, fmt.Errorf("list by phase %s: %w", status, err)
@@ -623,18 +654,16 @@ func (s *Store) UpdateMonitor(ctx context.Context, id string, p UpdateMonitorPar
 			if err := unstructured.SetNestedField(live.Object, int64(p.Config.StartDelayToleranceSec), "spec", "startDelayToleranceSec"); err != nil {
 				return fmt.Errorf("set startDelayToleranceSec: %w", err)
 			}
-			if p.Config.ScheduledStartTime != nil {
-				mt := metav1.NewTime(*p.Config.ScheduledStartTime)
-				b, err := json.Marshal(mt)
-				if err != nil {
-					return fmt.Errorf("marshal scheduledStartTime: %w", err)
+			for field, t := range map[string]*time.Time{
+				"scheduledStartTime": p.Config.ScheduledStartTime,
+				"scheduledEndTime":   p.Config.ScheduledEndTime,
+			} {
+				if t == nil {
+					continue
 				}
-				var raw string
-				if err := json.Unmarshal(b, &raw); err != nil {
-					return fmt.Errorf("unmarshal scheduledStartTime: %w", err)
-				}
-				if err := unstructured.SetNestedField(live.Object, raw, "spec", "scheduledStartTime"); err != nil {
-					return fmt.Errorf("set scheduledStartTime: %w", err)
+				raw := t.UTC().Format(time.RFC3339)
+				if err := unstructured.SetNestedField(live.Object, raw, "spec", field); err != nil {
+					return fmt.Errorf("set %s: %w", field, err)
 				}
 			}
 		}
