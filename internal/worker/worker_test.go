@@ -186,44 +186,6 @@ func TestWaitingModeSendsStreamEnded(t *testing.T) {
 	}
 }
 
-func TestWebhookFailureDeletesJob(t *testing.T) {
-	cfg := &config.WorkerConfig{
-		MonitorID:                  "mon-test",
-		StreamURL:                  "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
-		CallbackURL:                "http://example.com",
-		InternalAPIKey:             "internal-key",
-		WebhookURL:                 "http://example.com",
-		WebhookSigningKey:          "signing-key",
-		WaitingModeInitialInterval: 1 * time.Millisecond,
-		WaitingModeDelayedInterval: 1 * time.Millisecond,
-		ManifestFetchTimeout:       1 * time.Second,
-		ManifestRefreshInterval:    1 * time.Second,
-		SegmentFetchTimeout:        1 * time.Second,
-		SegmentMaxBytes:            1024,
-		AnalysisInterval:           1 * time.Second,
-		BlackoutThreshold:          1 * time.Second,
-		SilenceThreshold:           1 * time.Second,
-		SilenceDBThreshold:         -50,
-		DelayThreshold:             1 * time.Second,
-		FFmpegPath:                 "ffmpeg",
-		FFprobePath:                "ffprobe",
-		YtDlpPath:                  "yt-dlp",
-		StreamlinkPath:             "streamlink",
-	}
-
-	spyCallback := &spyCallbackClient{}
-	worker := NewWorkerWithDeps(cfg, &stubYtDlpClient{}, nil, nil, &failingWebhookSender{}, spyCallback)
-
-	worker.sendWebhook(context.Background(), webhook.EventStreamStarted, nil)
-
-	if !spyCallback.terminateCalled {
-		t.Fatalf("expected terminate to be called")
-	}
-	if spyCallback.terminateReason != "webhook_delivery_failed" {
-		t.Fatalf("terminate reason = %s, want webhook_delivery_failed", spyCallback.terminateReason)
-	}
-}
-
 type configurableManifestParser struct {
 	sequence uint64
 }
@@ -1258,22 +1220,26 @@ func TestAnalyzeNewSegments_SkipsPersistentlyFailingSegment(t *testing.T) {
 	}
 }
 
-func TestAnalyzeNewSegments_StopsBatchOnWebhookFailure(t *testing.T) {
+func TestAnalyzeNewSegments_ContinuesBatchOnWebhookFailure(t *testing.T) {
 	cfg := newTestWorkerConfig()
 	cfg.BlackoutThreshold = 1 * time.Second
 	parser := &windowManifestParser{}
 	analyzer := &blackAnalyzer{}
 	sender := &failingWebhookSender{}
 	w := NewWorkerWithDeps(cfg, &stubYtDlpClient{}, parser, analyzer, sender, &spyCallbackClient{})
+	defer w.outboxCancel()
 	w.currentManifestURL = "https://example.com/manifest.m3u8"
 	w.lastSegmentSequence = 0
 	w.lastSegmentURL = "http://example.com/seg0.ts"
 
 	parser.setWindow(testSegment(1, 2), testSegment(2, 2), testSegment(3, 2))
-	if err := w.analyzeNewSegments(context.Background()); err == nil {
-		t.Fatal("expected webhook delivery error")
+	if err := w.analyzeNewSegments(context.Background()); err != nil {
+		t.Fatalf("webhook failure must not abort analysis, got %v", err)
 	}
-	if analyzer.calls != 1 {
-		t.Fatalf("analyzer calls = %d, want 1 (batch must stop after failure)", analyzer.calls)
+	if analyzer.calls != 3 {
+		t.Fatalf("analyzer calls = %d, want 3 (monitoring continues despite webhook failure)", analyzer.calls)
+	}
+	if w.getState() == StateError {
+		t.Fatal("state must not become error on webhook failure")
 	}
 }

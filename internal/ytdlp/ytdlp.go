@@ -135,6 +135,48 @@ func (c *Client) run(ctx context.Context, name string, args []string) (stdout, s
 	return outBuf.String(), errBuf.String(), err
 }
 
+// ErrPermanent marks a yt-dlp failure that will not resolve by retrying, such
+// as a deleted, private or otherwise unavailable video.
+var ErrPermanent = errors.New("permanent yt-dlp error")
+
+// permanentErrorMarkers are lower-case fragments of yt-dlp stderr output that
+// indicate the video itself can no longer be monitored.
+var permanentErrorMarkers = []string{
+	"video unavailable",
+	"this video is unavailable",
+	"this video is not available",
+	"private video",
+	"this video is private",
+	"video has been removed",
+	"this video has been removed",
+	"this video is no longer available",
+	"account associated with this video has been terminated",
+	"video is no longer available",
+	"this video does not exist",
+	"incomplete youtube id",
+	"is not a valid url",
+	"unsupported url",
+}
+
+// IsPermanentError reports whether err (or the stderr text it carries)
+// indicates a failure that retrying cannot fix.
+func IsPermanentError(err error) bool {
+	if err == nil {
+		return false
+	}
+	return errors.Is(err, ErrPermanent)
+}
+
+func isPermanentStderr(stderr string) bool {
+	lower := strings.ToLower(stderr)
+	for _, m := range permanentErrorMarkers {
+		if strings.Contains(lower, m) {
+			return true
+		}
+	}
+	return false
+}
+
 // GetStreamInfo retrieves stream information using yt-dlp.
 func (c *Client) GetStreamInfo(ctx context.Context, streamURL string) (*StreamInfo, error) {
 	args := []string{
@@ -152,6 +194,9 @@ func (c *Client) GetStreamInfo(ctx context.Context, streamURL string) (*StreamIn
 
 	stdout, stderr, err := c.run(ctx, c.ytdlpPath, args)
 	if err != nil {
+		if isPermanentStderr(stderr) {
+			return nil, fmt.Errorf("yt-dlp failed: %w: %v (stderr: %s)", ErrPermanent, err, stderr)
+		}
 		return nil, fmt.Errorf("yt-dlp failed: %w (stderr: %s)", err, stderr)
 	}
 
@@ -184,11 +229,15 @@ func (c *Client) GetManifestURL(ctx context.Context, streamURL string) (string, 
 
 	args = append(args, "--", streamURL)
 
-	stdout, _, err := c.run(ctx, c.ytdlpPath, args)
+	stdout, stderr, err := c.run(ctx, c.ytdlpPath, args)
 	if err != nil {
 		// Try streamlink as fallback (unless the caller's context is done)
 		if ctx.Err() != nil {
 			return "", ctx.Err()
+		}
+		// A deleted/private video cannot be fixed by another extractor.
+		if isPermanentStderr(stderr) {
+			return "", fmt.Errorf("yt-dlp failed: %w: %v (stderr: %s)", ErrPermanent, err, stderr)
 		}
 		return c.getManifestURLWithStreamlink(ctx, streamURL)
 	}

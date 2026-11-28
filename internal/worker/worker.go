@@ -92,6 +92,9 @@ type Worker struct {
 	lastSegmentURL      string
 	segmentErrorStart   *time.Time
 	segmentErrorSent    bool
+	segmentErrorChecked time.Time
+	segmentAlertSent    bool  // alert.segment_error was sent for the current error run
+	fatalErr            error // set when a helper decided the monitor must end in error
 	lastLiveCheck       time.Time
 	lastSegmentInfo     *manifest.Segment
 	lastNewSegmentTime  time.Time
@@ -120,6 +123,25 @@ type Worker struct {
 
 	// Metadata for webhooks
 	metadata json.RawMessage
+
+	// Webhook retry outbox (see outbox.go)
+	outboxMu           sync.Mutex
+	outbox             []*outboxJob
+	outboxRunning      bool
+	outboxDone         chan struct{}
+	outboxCtx          context.Context
+	outboxCancel       context.CancelFunc
+	outboxFlush        chan struct{}
+	flushOnce          sync.Once
+	webhookDropped     int
+	webhookRetryBase   time.Duration
+	webhookRetryMax    time.Duration
+	webhookRetryMaxAge time.Duration
+
+	// Continuous-failure policy (see failures.go)
+	failureWindow    time.Duration // give up after this long without any success
+	failureBackoff   time.Duration // initial retry wait after a failure
+	failureBackoffMx time.Duration // cap of the retry wait
 }
 
 // NewWorker creates a new worker.
@@ -151,16 +173,26 @@ func NewWorkerWithDeps(
 	if callbackClient == nil {
 		callbackClient = NewCallbackClient(cfg.CallbackURL, cfg.InternalAPIKey)
 	}
+	outboxCtx, outboxCancel := context.WithCancel(context.Background())
 	return &Worker{
-		cfg:            cfg,
-		ytdlpClient:    ytdlpClient,
-		manifestParser: manifestParser,
-		analyzer:       analyzer,
-		webhookSender:  webhookSender,
-		callbackClient: callbackClient,
-		state:          StateWaiting,
-		streamStatus:   model.StreamStatusUnknown,
-		shutdownCh:     make(chan struct{}),
+		outboxCtx:          outboxCtx,
+		outboxCancel:       outboxCancel,
+		outboxFlush:        make(chan struct{}),
+		webhookRetryBase:   defaultWebhookRetryBase,
+		webhookRetryMax:    defaultWebhookRetryMax,
+		webhookRetryMaxAge: defaultWebhookRetryMaxAge,
+		failureWindow:      defaultFailureWindow,
+		failureBackoff:     defaultFailureBackoff,
+		failureBackoffMx:   defaultFailureBackoffMax,
+		cfg:                cfg,
+		ytdlpClient:        ytdlpClient,
+		manifestParser:     manifestParser,
+		analyzer:           analyzer,
+		webhookSender:      webhookSender,
+		callbackClient:     callbackClient,
+		state:              StateWaiting,
+		streamStatus:       model.StreamStatusUnknown,
+		shutdownCh:         make(chan struct{}),
 	}
 }
 
@@ -170,6 +202,10 @@ func (w *Worker) Run(ctx context.Context) error {
 		zap.String("monitor_id", w.cfg.MonitorID),
 		zap.String("stream_url", w.cfg.StreamURL),
 	)
+
+	// Give queued webhooks a last delivery attempt before exiting.
+	defer w.outboxCancel()
+	defer w.drainWebhooks(webhookDrainTimeout)
 
 	// Ensure temp directory exists
 	if err := w.analyzer.EnsureTmpDir(); err != nil {
@@ -232,6 +268,7 @@ func (w *Worker) waitingMode(ctx context.Context) error {
 	interval := w.cfg.WaitingModeInitialInterval
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
+	var failures failureTracker
 
 	// Check if delayed alert should be sent
 	delayAlertSent := false
@@ -260,8 +297,25 @@ func (w *Worker) waitingMode(ctx context.Context) error {
 
 		isLive, info, err := w.ytdlpClient.IsStreamLive(ctx, w.cfg.StreamURL)
 		if err != nil {
-			log.Warn("failed to check stream status", zap.Error(err))
+			if ctx.Err() != nil {
+				return nil
+			}
+			wait, fatal := failures.record(err, w.failureWindow, w.failureBackoff, w.failureBackoffMx)
+			if fatal != nil {
+				log.Error("giving up waiting for stream", zap.Error(fatal))
+				return fatal
+			}
+			log.Warn("failed to check stream status",
+				zap.Int("consecutive_failures", failures.count),
+				zap.Duration("retry_in", wait),
+				zap.Error(err),
+			)
+			ticker.Reset(wait)
 			continue
+		}
+		if failures.count > 0 {
+			failures.reset()
+			ticker.Reset(interval)
 		}
 
 		// Update stream status
@@ -284,10 +338,6 @@ func (w *Worker) waitingMode(ctx context.Context) error {
 			w.sendWebhook(ctx, webhook.EventStreamStarted, map[string]interface{}{
 				"title": title,
 			})
-			if w.getState() == StateError {
-				w.reportStatus(ctx, model.StatusError, nil)
-				return fmt.Errorf("webhook delivery failed")
-			}
 
 			// Transition to monitoring
 			w.setState(StateMonitoring)
@@ -298,9 +348,8 @@ func (w *Worker) waitingMode(ctx context.Context) error {
 		// Check for scheduled start delay
 		if w.cfg.ScheduledStartTime != nil && time.Now().After(*w.cfg.ScheduledStartTime) {
 			if interval != w.cfg.WaitingModeDelayedInterval {
-				ticker.Stop()
 				interval = w.cfg.WaitingModeDelayedInterval
-				ticker = time.NewTicker(interval)
+				ticker.Reset(interval)
 			}
 		}
 		if w.cfg.ScheduledStartTime != nil && !delayAlertSent {
@@ -331,10 +380,6 @@ func (w *Worker) waitingMode(ctx context.Context) error {
 				w.sendWebhook(ctx, webhook.EventStreamEnded, map[string]interface{}{
 					"reason": info.LiveStatus,
 				})
-				if w.getState() == StateError {
-					w.reportStatus(ctx, model.StatusError, nil)
-					return fmt.Errorf("webhook delivery failed")
-				}
 				w.setState(StateCompleted)
 				w.reportStatus(ctx, model.StatusCompleted, nil)
 				return nil
@@ -383,9 +428,12 @@ func (w *Worker) monitoringMode(ctx context.Context) error {
 	w.reportStatus(ctx, model.StatusMonitoring, nil)
 
 	// Get initial manifest URL
-	manifestURL, err := w.ytdlpClient.GetManifestURL(ctx, w.cfg.StreamURL)
+	manifestURL, err := w.getInitialManifestURL(ctx)
 	if err != nil {
 		return fmt.Errorf("get manifest URL: %w", err)
+	}
+	if manifestURL == "" { // shutdown requested while retrying
+		return nil
 	}
 	w.mu.Lock()
 	w.currentManifestURL = manifestURL
@@ -445,7 +493,7 @@ func (w *Worker) monitoringMode(ctx context.Context) error {
 			log.Warn("segment analysis failed", zap.Error(err))
 			if w.handleSegmentError(ctx, err) {
 				if w.getState() == StateError {
-					return fmt.Errorf("webhook delivery failed")
+					return w.takeFatalErr()
 				}
 				w.reportStatus(ctx, model.StatusCompleted, nil)
 				return nil
@@ -508,9 +556,6 @@ func (w *Worker) analyzeNewSegments(ctx context.Context) error {
 		w.sendWebhook(ctx, webhook.EventStreamEnded, map[string]interface{}{
 			"reason": "endlist_detected",
 		})
-		if w.getState() == StateError {
-			return fmt.Errorf("webhook delivery failed")
-		}
 		w.setState(StateCompleted)
 		return nil
 	}
@@ -522,9 +567,6 @@ func (w *Worker) analyzeNewSegments(ctx context.Context) error {
 
 	if len(batch.Segments) == 0 {
 		w.checkSuspension(ctx)
-		if w.getState() == StateError {
-			return fmt.Errorf("webhook delivery failed")
-		}
 		return w.pendingSkippedErr()
 	}
 
@@ -544,9 +586,6 @@ func (w *Worker) analyzeNewSegments(ctx context.Context) error {
 		w.mu.Unlock()
 
 		if err := w.analyzeSegment(ctx, segment, isRebaseline); err != nil {
-			if w.getState() == StateError {
-				return err
-			}
 			if !w.giveUpOnSegment(segment, err) {
 				return err
 			}
@@ -558,9 +597,6 @@ func (w *Worker) analyzeNewSegments(ctx context.Context) error {
 		w.failingSegmentCount = 0
 		w.skippedSegmentErr = nil
 		w.mu.Unlock()
-		if w.getState() == StateError {
-			return fmt.Errorf("webhook delivery failed")
-		}
 		if w.isShutdownRequested() {
 			return nil
 		}
@@ -681,9 +717,6 @@ func (w *Worker) analyzeSegment(ctx context.Context, segment *manifest.Segment, 
 
 		if wasSuspended {
 			w.sendWebhook(ctx, webhook.EventStreamResumed, nil)
-			if w.getState() == StateError {
-				return fmt.Errorf("webhook delivery failed")
-			}
 		}
 	}
 
@@ -823,32 +856,54 @@ func (w *Worker) handleSegmentError(ctx context.Context, err error) bool {
 		now := time.Now()
 		w.segmentErrorStart = &now
 		w.segmentErrorSent = false
+		w.segmentAlertSent = false
+		w.segmentErrorChecked = time.Time{}
 	}
 
-	if time.Since(*w.segmentErrorStart) >= 60*time.Second && !w.segmentErrorSent {
+	// Alert once after 60s of errors, then keep re-checking whether the stream
+	// is still live every segmentErrorRecheckInterval while errors persist, so
+	// a stream that ended during the outage is not monitored forever.
+	// If the liveness check itself fails before the alert went out, retry it
+	// soon (segmentAlertRetryInterval) rather than waiting for the long recheck.
+	sinceChecked := time.Since(w.segmentErrorChecked)
+	alertDue := time.Since(*w.segmentErrorStart) >= 60*time.Second && !w.segmentAlertSent &&
+		sinceChecked >= segmentAlertRetryInterval
+	recheckDue := w.segmentAlertSent && sinceChecked >= segmentErrorRecheckInterval
+	if alertDue || recheckDue {
 		w.segmentErrorSent = true
+		w.segmentErrorChecked = time.Now()
+		sendAlert := !w.segmentAlertSent
 		w.mu.Unlock()
 
 		isLive, _, checkErr := w.ytdlpClient.IsStreamLive(ctx, w.cfg.StreamURL)
 		if checkErr != nil {
 			log.Warn("failed to check stream status during segment error", zap.Error(checkErr))
+			if ytdlp.IsPermanentError(checkErr) {
+				w.mu.Lock()
+				w.state = StateError
+				w.fatalErr = fmt.Errorf("stream is unavailable: %w", checkErr)
+				w.mu.Unlock()
+				return true
+			}
 			return false
 		}
 		if !isLive {
 			w.sendWebhook(ctx, webhook.EventStreamEnded, map[string]interface{}{
 				"reason": "segment_error_threshold",
 			})
-			if w.getState() == StateError {
-				return true
-			}
 			w.setState(StateCompleted)
 			return true
 		}
 
-		w.sendWebhook(ctx, webhook.EventAlertSegmentError, map[string]interface{}{
-			"error":        err.Error(),
-			"duration_sec": 60,
-		})
+		if sendAlert {
+			w.mu.Lock()
+			w.segmentAlertSent = true
+			w.mu.Unlock()
+			w.sendWebhook(ctx, webhook.EventAlertSegmentError, map[string]interface{}{
+				"error":        err.Error(),
+				"duration_sec": 60,
+			})
+		}
 		return false
 	}
 
@@ -861,6 +916,7 @@ func (w *Worker) clearSegmentError() {
 	w.mu.Lock()
 	w.segmentErrorStart = nil
 	w.segmentErrorSent = false
+	w.segmentAlertSent = false
 	w.mu.Unlock()
 }
 
@@ -878,40 +934,47 @@ func (w *Worker) sendWebhook(ctx context.Context, eventType webhook.EventType, d
 		Metadata:  w.metadata,
 	}
 
-	result := w.webhookSender.Send(ctx, w.cfg.WebhookURL, payload)
+	job := &outboxJob{eventType: eventType, payload: payload, enqueued: payload.Timestamp}
 
+	// Earlier events are still being retried: queue behind them so that the
+	// receiver sees events in order.
+	if w.outboxPending() {
+		w.queueFailedWebhook(job, nil)
+		return
+	}
+
+	result := w.webhookSender.Send(ctx, w.cfg.WebhookURL, payload)
 	if result.Success {
 		log.Info("webhook delivered",
 			zap.String("event_type", string(eventType)),
 			zap.Int("attempts", result.Attempts),
 		)
+		return
 	}
 
-	if !result.Success {
-		if w.isShutdownRequested() || ctx.Err() != nil {
-			log.Warn("webhook delivery failed during shutdown",
-				zap.String("event_type", string(eventType)),
-				zap.Int("attempts", result.Attempts),
-				zap.String("error", result.Error),
-			)
-			return
-		}
-		log.Error("webhook delivery failed",
+	if w.isShutdownRequested() || ctx.Err() != nil {
+		log.Warn("webhook delivery failed during shutdown",
 			zap.String("event_type", string(eventType)),
 			zap.Int("attempts", result.Attempts),
 			zap.String("error", result.Error),
 		)
+		return
+	}
+	log.Error("webhook delivery failed; will keep retrying in the background and continue monitoring",
+		zap.String("event_type", string(eventType)),
+		zap.Int("attempts", result.Attempts),
+		zap.String("error", result.Error),
+	)
+	w.queueFailedWebhook(job, result)
+}
 
-		// Per requirements: if webhook fails after all retries, delete the monitoring job
-		// (don't send monitor.error event)
-		w.setState(StateError)
-		if w.callbackClient != nil {
-			terminateCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			if err := w.callbackClient.TerminateMonitor(terminateCtx, w.cfg.MonitorID, "webhook_delivery_failed"); err != nil {
-				log.Error("failed to request monitor termination", zap.Error(err))
-			}
-		}
+// queueFailedWebhook hands an undelivered event to the retry outbox. A failed
+// delivery never stops monitoring; it is only recorded in the logs.
+func (w *Worker) queueFailedWebhook(job *outboxJob, _ *webhook.SendResult) {
+	if !w.enqueueWebhook(job) {
+		log.Error("webhook outbox full; dropping event",
+			zap.String("event_type", string(job.eventType)),
+		)
 	}
 }
 
@@ -948,9 +1011,6 @@ func (w *Worker) checkLiveStatus(ctx context.Context) error {
 		w.sendWebhook(ctx, webhook.EventStreamEnded, map[string]interface{}{
 			"reason": "stream_no_longer_live",
 		})
-		if w.getState() == StateError {
-			return fmt.Errorf("webhook delivery failed")
-		}
 		w.setState(StateCompleted)
 	}
 	return nil
@@ -1022,6 +1082,12 @@ func (w *Worker) getAudioHealth() string {
 func (w *Worker) transitionToError(ctx context.Context, reason string) {
 	w.setState(StateError)
 	w.reportStatus(ctx, model.StatusError, nil)
+	if len(reason) > 500 {
+		reason = reason[:500]
+	}
+	w.sendWebhook(ctx, webhook.EventMonitorError, map[string]interface{}{
+		"reason": reason,
+	})
 }
 
 // gracefulShutdown performs cleanup on shutdown.
@@ -1075,4 +1141,15 @@ func (w *Worker) SetMetadata(metadata json.RawMessage) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.metadata = metadata
+}
+
+// takeFatalErr returns the error recorded by a helper that moved the worker to
+// the error state.
+func (w *Worker) takeFatalErr() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.fatalErr != nil {
+		return w.fatalErr
+	}
+	return fmt.Errorf("worker in error state")
 }
