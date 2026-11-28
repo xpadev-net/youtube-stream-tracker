@@ -513,8 +513,7 @@ func (w *Worker) monitoringMode(ctx context.Context) error {
 				if w.getState() == StateError {
 					return w.takeFatalErr()
 				}
-				w.drainTerminal()
-				w.reportFinalStatus(model.StatusCompleted)
+				w.finishTerminal(model.StatusCompleted)
 				return nil
 			}
 		} else {
@@ -1129,6 +1128,12 @@ func (w *Worker) transitionToError(ctx context.Context, reason string) {
 	w.finishTerminal(model.StatusError)
 }
 
+func (w *Worker) leftWaitingNow() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.leftWaiting
+}
+
 func (w *Worker) markLeftWaiting() {
 	w.mu.Lock()
 	w.leftWaiting = true
@@ -1154,9 +1159,22 @@ func (w *Worker) finishTerminal(status model.MonitorStatus) {
 	w.mu.Unlock()
 
 	if !left && w.outboxPending() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		w.reportStatus(ctx, model.StatusMonitoring, &StatusUpdate{StreamStatus: string(stream)})
-		cancel()
+		// Retry so a transient gateway error does not leave the reservation
+		// exposed for the whole drain.
+		for i := 0; i < 3 && !w.leftWaitingNow(); i++ {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			err := w.callbackClient.ReportStatus(ctx, w.cfg.MonitorID, model.StatusMonitoring, &StatusUpdate{StreamStatus: string(stream)})
+			cancel()
+			if err == nil {
+				w.markLeftWaiting()
+				break
+			}
+			if w.handlePhaseRejected(err) {
+				break
+			}
+			log.Warn("failed to leave waiting phase before draining", zap.Int("attempt", i+1), zap.Error(err))
+			time.Sleep(time.Duration(i+1) * 200 * time.Millisecond)
+		}
 	}
 	w.drainTerminal()
 	w.reportFinalStatus(status)

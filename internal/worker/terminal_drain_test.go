@@ -256,3 +256,29 @@ func TestFinishTerminalNoPendingEventsReportsOnlyFinal(t *testing.T) {
 	w.finishTerminal(model.StatusCompleted)
 	assertPhases(t, rec.got(), model.StatusCompleted)
 }
+
+type flakyPhaseRecorder struct {
+	phaseRecorder
+	failMonitoring int
+}
+
+func (p *flakyPhaseRecorder) ReportStatus(ctx context.Context, id string, st model.MonitorStatus, u *StatusUpdate) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.phases = append(p.phases, st)
+	if st == model.StatusMonitoring && p.failMonitoring > 0 {
+		p.failMonitoring--
+		return context.DeadlineExceeded
+	}
+	return nil
+}
+
+func TestFinishTerminalRetriesLeavingWaiting(t *testing.T) {
+	rec := &flakyPhaseRecorder{failMonitoring: 2}
+	w := newFastRetryWorker(&flakyWebhookSender{failFirst: 1 << 30}, rec, &stubYtDlpClient{})
+	w.webhookRetryBase = 5 * time.Millisecond
+	w.terminalDrainTimeout = 50 * time.Millisecond
+	w.sendWebhook(context.Background(), webhook.EventStreamEnded, nil)
+	w.finishTerminal(model.StatusCompleted)
+	assertPhases(t, rec.got(), model.StatusMonitoring, model.StatusMonitoring, model.StatusMonitoring, model.StatusCompleted)
+}
