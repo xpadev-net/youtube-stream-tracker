@@ -37,6 +37,10 @@ const suspensionAlertThreshold = 10 * time.Second
 // analysis cycle. Segments beyond the cap are treated as missed.
 const maxSegmentsPerCycle = 10
 
+// maxSegmentFailures is how many consecutive cycles a single segment may fail
+// (fetch/save/analyze) before it is skipped as a gap.
+const maxSegmentFailures = 3
+
 // WebhookSender provides webhook delivery.
 type WebhookSender interface {
 	Send(ctx context.Context, url string, payload *webhook.Payload) *webhook.SendResult
@@ -93,6 +97,9 @@ type Worker struct {
 	lastNewSegmentTime  time.Time
 	suspendedAlertSent  bool
 	manifestURLChanged  bool
+
+	failingSegmentURL   string
+	failingSegmentCount int
 
 	// Analysis state
 	blackoutStart      *time.Time
@@ -536,13 +543,55 @@ func (w *Worker) analyzeNewSegments(ctx context.Context) error {
 		w.mu.Unlock()
 
 		if err := w.analyzeSegment(ctx, segment, isRebaseline); err != nil {
-			return err
+			if w.getState() == StateError {
+				return err
+			}
+			if !w.giveUpOnSegment(segment, err) {
+				return err
+			}
+			// Persistently failing segment: record a gap and move on.
+			continue
+		}
+		w.mu.Lock()
+		w.failingSegmentURL = ""
+		w.failingSegmentCount = 0
+		w.mu.Unlock()
+		if w.getState() == StateError {
+			return fmt.Errorf("webhook delivery failed")
 		}
 		if w.isShutdownRequested() {
 			return nil
 		}
 	}
 	return nil
+}
+
+// giveUpOnSegment counts consecutive failures of the same segment. After
+// maxSegmentFailures it advances the analysis position past the segment (a gap)
+// so newer media is not blocked behind it, and reports true.
+func (w *Worker) giveUpOnSegment(segment *manifest.Segment, cause error) bool {
+	w.mu.Lock()
+	if w.failingSegmentURL != segment.URL {
+		w.failingSegmentURL = segment.URL
+		w.failingSegmentCount = 0
+	}
+	w.failingSegmentCount++
+	if w.failingSegmentCount < maxSegmentFailures {
+		w.mu.Unlock()
+		return false
+	}
+	w.lastSegmentSequence = segment.Sequence
+	w.lastSegmentURL = segment.URL
+	w.failingSegmentURL = ""
+	w.failingSegmentCount = 0
+	w.mu.Unlock()
+
+	log.Warn("giving up on persistently failing segment, treating as gap",
+		zap.Uint64("sequence", segment.Sequence),
+		zap.Error(cause),
+	)
+	w.resetContinuityOnGap()
+	return true
 }
 
 // resetContinuityOnGap resets in-progress blackout/silence counters because

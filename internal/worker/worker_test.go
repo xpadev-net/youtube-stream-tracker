@@ -1069,6 +1069,7 @@ func TestClaimMonitoringStopsOnPhaseRejected(t *testing.T) {
 type windowManifestParser struct {
 	mu       sync.Mutex
 	segments []*manifest.Segment
+	failURL  string
 }
 
 func (p *windowManifestParser) setWindow(segs ...*manifest.Segment) {
@@ -1100,6 +1101,9 @@ func (p *windowManifestParser) IsEndList(ctx context.Context, manifestURL string
 }
 
 func (p *windowManifestParser) FetchSegment(ctx context.Context, segmentURL string) ([]byte, error) {
+	if p.failURL != "" && segmentURL == p.failURL {
+		return nil, fmt.Errorf("404")
+	}
 	return []byte("data"), nil
 }
 
@@ -1201,5 +1205,61 @@ func TestAnalyzeNewSegments_GapResetsContinuity(t *testing.T) {
 	}
 	if len(sender.calls) != 1 || sender.calls[0].EventType != webhook.EventAlertBlackout {
 		t.Fatalf("expected blackout alert after contiguous segments, got %+v", sender.calls)
+	}
+}
+
+func TestAnalyzeNewSegments_SkipsPersistentlyFailingSegment(t *testing.T) {
+	cfg := newTestWorkerConfig()
+	cfg.BlackoutThreshold = 60 * time.Second
+	parser := &windowManifestParser{}
+	analyzer := &blackAnalyzer{}
+	w := NewWorkerWithDeps(cfg, &stubYtDlpClient{}, parser, analyzer, &captureWebhookSender{}, &spyCallbackClient{})
+	w.currentManifestURL = "https://example.com/manifest.m3u8"
+	ctx := context.Background()
+
+	parser.setWindow(testSegment(1, 2))
+	if err := w.analyzeNewSegments(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	parser.failURL = testSegment(2, 2).URL
+	parser.setWindow(testSegment(1, 2), testSegment(2, 2), testSegment(3, 2))
+	for i := 1; i < maxSegmentFailures; i++ {
+		if err := w.analyzeNewSegments(ctx); err == nil {
+			t.Fatalf("attempt %d: expected error", i)
+		}
+		if w.lastSegmentSequence != 1 {
+			t.Fatalf("position advanced too early: %d", w.lastSegmentSequence)
+		}
+	}
+	// Final failure: gap recorded, newer segment 3 analyzed in the same cycle.
+	if err := w.analyzeNewSegments(ctx); err != nil {
+		t.Fatalf("expected failing segment to be skipped, got %v", err)
+	}
+	if w.lastSegmentSequence != 3 {
+		t.Fatalf("lastSegmentSequence = %d, want 3", w.lastSegmentSequence)
+	}
+	if w.consecutiveBlack != 2 {
+		t.Fatalf("consecutiveBlack = %v, want 2 (reset by gap)", w.consecutiveBlack)
+	}
+}
+
+func TestAnalyzeNewSegments_StopsBatchOnWebhookFailure(t *testing.T) {
+	cfg := newTestWorkerConfig()
+	cfg.BlackoutThreshold = 1 * time.Second
+	parser := &windowManifestParser{}
+	analyzer := &blackAnalyzer{}
+	sender := &failingWebhookSender{}
+	w := NewWorkerWithDeps(cfg, &stubYtDlpClient{}, parser, analyzer, sender, &spyCallbackClient{})
+	w.currentManifestURL = "https://example.com/manifest.m3u8"
+	w.lastSegmentSequence = 0
+	w.lastSegmentURL = "http://example.com/seg0.ts"
+
+	parser.setWindow(testSegment(1, 2), testSegment(2, 2), testSegment(3, 2))
+	if err := w.analyzeNewSegments(context.Background()); err == nil {
+		t.Fatal("expected webhook delivery error")
+	}
+	if analyzer.calls != 1 {
+		t.Fatalf("analyzer calls = %d, want 1 (batch must stop after failure)", analyzer.calls)
 	}
 }

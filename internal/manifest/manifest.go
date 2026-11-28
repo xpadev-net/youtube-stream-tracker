@@ -199,7 +199,9 @@ func selectNewSegments(all []*Segment, after *Segment, maxSegments int) *Segment
 
 	found := -1
 	for i := len(all) - 1; i >= 0; i-- {
-		if all[i].URL == after.URL && all[i].Sequence == after.Sequence {
+		// Match by URL only: without EXT-X-MEDIA-SEQUENCE the computed
+		// sequence is the window index and shifts as the playlist slides.
+		if all[i].URL == after.URL {
 			found = i
 			break
 		}

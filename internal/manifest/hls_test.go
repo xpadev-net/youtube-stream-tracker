@@ -367,3 +367,26 @@ b.ts
 		t.Fatalf("got %+v", b.Segments)
 	}
 }
+
+func TestGetNewSegmentsHLSNoMediaSequenceSlidingWindow(t *testing.T) {
+	server := newHLSServer(t, `#EXTM3U
+#EXT-X-VERSION:3
+#EXT-X-TARGETDURATION:2
+#EXTINF:2.0,
+c.ts
+#EXTINF:2.0,
+d.ts
+#EXTINF:2.0,
+e.ts
+`)
+	parser := newTestParser()
+	// c was analyzed when the window was [a,b,c], where it had index 2.
+	after := &Segment{URL: server.URL + "/c.ts", Sequence: 2}
+	b, err := parser.GetNewSegments(context.Background(), server.URL+"/p.m3u8", after, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(b.Segments) != 2 || b.Segments[0].URL != server.URL+"/d.ts" || b.Segments[1].URL != server.URL+"/e.ts" || b.Skipped != 0 {
+		t.Fatalf("got %+v skipped=%d", b.Segments, b.Skipped)
+	}
+}
