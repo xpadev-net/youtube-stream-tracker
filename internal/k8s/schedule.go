@@ -13,6 +13,9 @@ import (
 // scheduleStore is the subset of *store.Store the SchedulePromoter needs.
 type scheduleStore interface {
 	ListScheduled(ctx context.Context) ([]*model.Monitor, error)
+	// TransitionStatus conditionally changes the phase and returns the
+	// monitor as written by that same live update (never a cached copy).
+	TransitionStatus(ctx context.Context, id string, current, next model.MonitorStatus) (*model.Monitor, bool, error)
 	UpdateStatusWithCondition(ctx context.Context, id string, current, next model.MonitorStatus) (bool, error)
 }
 
@@ -94,7 +97,7 @@ func (p *SchedulePromoter) tick(ctx context.Context) {
 			continue
 		}
 
-		won, err := p.store.UpdateStatusWithCondition(ctx, m.ID, model.StatusScheduled, model.StatusInitializing)
+		live, won, err := p.store.TransitionStatus(ctx, m.ID, model.StatusScheduled, model.StatusInitializing)
 		if err != nil {
 			log.Error("schedule promoter: failed to promote reservation",
 				zap.String("monitor_id", m.ID), zap.Error(err))
@@ -104,18 +107,33 @@ func (p *SchedulePromoter) tick(ctx context.Context) {
 			continue
 		}
 
+		m = live
+
+		// The cached copy may predate a PATCH (e.g. the start time was
+		// postponed); re-check eligibility against the live spec.
+		if m.Config.ScheduledStartTime == nil || m.Config.ScheduledStartTime.After(deadline) {
+			p.revert(ctx, m.ID)
+			continue
+		}
+
 		if err := p.reconciler.CreateMonitorPod(ctx, m, p.internalAPIKey, p.webhookSigningKey, p.secretsName, p.internalKeyName, p.signingKeyName); err != nil {
 			log.Error("schedule promoter: failed to create pod for promoted reservation",
 				zap.String("monitor_id", m.ID), zap.Error(err))
 			// Return the reservation to "scheduled" so the next tick retries.
 			// Otherwise it would sit in "initializing" with no Pod and the
 			// reconciler's missing-Pod pass would mark it "error".
-			if _, rerr := p.store.UpdateStatusWithCondition(ctx, m.ID, model.StatusInitializing, model.StatusScheduled); rerr != nil {
-				log.Error("schedule promoter: failed to revert promotion after pod creation failure",
-					zap.String("monitor_id", m.ID), zap.Error(rerr))
-			}
+			p.revert(ctx, m.ID)
 			continue
 		}
 		log.Info("promoted reservation", zap.String("monitor_id", m.ID))
+	}
+}
+
+// revert returns a just-promoted monitor to "scheduled" so a later tick
+// reconsiders it.
+func (p *SchedulePromoter) revert(ctx context.Context, id string) {
+	if _, err := p.store.UpdateStatusWithCondition(ctx, id, model.StatusInitializing, model.StatusScheduled); err != nil {
+		log.Error("schedule promoter: failed to revert promotion",
+			zap.String("monitor_id", id), zap.Error(err))
 	}
 }

@@ -14,10 +14,11 @@ type fakeScheduleStore struct {
 	mu     sync.Mutex
 	phases map[string]model.MonitorStatus
 	mons   map[string]*model.Monitor
+	live   map[string]*model.Monitor // optional: differs from mons to simulate a stale cache
 }
 
 func newFakeScheduleStore(ms ...*model.Monitor) *fakeScheduleStore {
-	s := &fakeScheduleStore{phases: map[string]model.MonitorStatus{}, mons: map[string]*model.Monitor{}}
+	s := &fakeScheduleStore{phases: map[string]model.MonitorStatus{}, mons: map[string]*model.Monitor{}, live: map[string]*model.Monitor{}}
 	for _, m := range ms {
 		s.phases[m.ID] = m.Status
 		s.mons[m.ID] = m
@@ -45,6 +46,19 @@ func (s *fakeScheduleStore) UpdateStatusWithCondition(_ context.Context, id stri
 	}
 	s.phases[id] = next
 	return true, nil
+}
+
+func (s *fakeScheduleStore) TransitionStatus(ctx context.Context, id string, cur, next model.MonitorStatus) (*model.Monitor, bool, error) {
+	ok, err := s.UpdateStatusWithCondition(ctx, id, cur, next)
+	if err != nil || !ok {
+		return nil, false, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if live, has := s.live[id]; has {
+		return live, true, nil
+	}
+	return s.mons[id], true, nil
 }
 
 type fakePodCreator struct {
@@ -168,4 +182,29 @@ func TestTickPodCreationFailureRevertsAndRetries(t *testing.T) {
 			t.Fatalf("phase[%s] = %s, want initializing after retry", id, st.phases[id])
 		}
 	}
+}
+
+func TestTickUsesLiveSpecAndRechecksEligibility(t *testing.T) {
+	now := time.Now()
+	near := now.Add(time.Minute)
+	postponed := now.Add(2 * time.Hour)
+	st := newFakeScheduleStore(reservation("m1", &near))
+	// The API postponed the reservation after the cache snapshot.
+	st.live["m1"] = reservation("m1", &postponed)
+	pc := &fakePodCreator{}
+	newTestPromoter(st, pc, now).tick(context.Background())
+
+	if len(pc.created) != 0 {
+		t.Fatalf("pods created = %v, want none for a postponed reservation", pc.created)
+	}
+	if st.phases["m1"] != model.StatusScheduled {
+		t.Fatalf("phase = %s, want scheduled after revert", st.phases["m1"])
+	}
+}
+
+func (r *racyStore) TransitionStatus(ctx context.Context, id string, cur, next model.MonitorStatus) (*model.Monitor, bool, error) {
+	r.fakeScheduleStore.mu.Lock()
+	r.fakeScheduleStore.phases[id] = model.StatusInitializing
+	r.fakeScheduleStore.mu.Unlock()
+	return r.fakeScheduleStore.TransitionStatus(ctx, id, cur, next)
 }
