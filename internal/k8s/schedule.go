@@ -1,0 +1,116 @@
+package k8s
+
+import (
+	"context"
+	"time"
+
+	"go.uber.org/zap"
+
+	"github.com/xpadev-net/youtube-stream-tracker/internal/log"
+	"github.com/xpadev-net/youtube-stream-tracker/internal/model"
+)
+
+// scheduleStore is the subset of *store.Store the SchedulePromoter needs.
+type scheduleStore interface {
+	ListScheduled(ctx context.Context) ([]*model.Monitor, error)
+	UpdateStatusWithCondition(ctx context.Context, id string, current, next model.MonitorStatus) (bool, error)
+}
+
+// podCreator creates the worker Pod for a monitor. *Reconciler satisfies it,
+// so the immediate (API) and deferred (promotion) paths share one
+// implementation.
+type podCreator interface {
+	CreateMonitorPod(ctx context.Context, monitor *model.Monitor, internalAPIKey, webhookSigningKey, secretsName, internalKey, signingKey string) error
+}
+
+// SchedulePromoter promotes reservations (monitors in the "scheduled" phase,
+// which have no worker Pod yet) to "initializing" and creates their Pod once
+// the scheduled start time is within leadTime.
+type SchedulePromoter struct {
+	store      scheduleStore
+	reconciler podCreator
+	leadTime   time.Duration
+	now        func() time.Time
+
+	internalAPIKey    string
+	webhookSigningKey string
+	secretsName       string
+	internalKeyName   string
+	signingKeyName    string
+}
+
+// NewSchedulePromoter creates a SchedulePromoter.
+func NewSchedulePromoter(s scheduleStore, r podCreator, leadTime time.Duration, internalAPIKey, webhookSigningKey, secretsName, internalKeyName, signingKeyName string) *SchedulePromoter {
+	return &SchedulePromoter{
+		store:             s,
+		reconciler:        r,
+		leadTime:          leadTime,
+		now:               time.Now,
+		internalAPIKey:    internalAPIKey,
+		webhookSigningKey: webhookSigningKey,
+		secretsName:       secretsName,
+		internalKeyName:   internalKeyName,
+		signingKeyName:    signingKeyName,
+	}
+}
+
+// RunPeriodic runs tick on a ticker until ctx is cancelled.
+func (p *SchedulePromoter) RunPeriodic(ctx context.Context, interval time.Duration) {
+	log.Info("starting schedule promoter",
+		zap.Duration("interval", interval),
+		zap.Duration("lead_time", p.leadTime),
+	)
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			log.Info("schedule promoter stopped")
+			return
+		case <-ticker.C:
+			p.tick(ctx)
+		}
+	}
+}
+
+// tick promotes every reservation whose scheduled start time is within
+// leadTime. The scheduled -> initializing transition is conditional, so only
+// the caller that wins it creates the Pod; this keeps promotion exactly-once
+// even if ticks overlap or another gateway replica races us.
+func (p *SchedulePromoter) tick(ctx context.Context) {
+	monitors, err := p.store.ListScheduled(ctx)
+	if err != nil {
+		log.Error("schedule promoter: failed to list scheduled monitors", zap.Error(err))
+		return
+	}
+
+	deadline := p.now().Add(p.leadTime)
+	for _, m := range monitors {
+		if ctx.Err() != nil {
+			return
+		}
+		if m.Config.ScheduledStartTime == nil || m.Config.ScheduledStartTime.After(deadline) {
+			continue
+		}
+
+		won, err := p.store.UpdateStatusWithCondition(ctx, m.ID, model.StatusScheduled, model.StatusInitializing)
+		if err != nil {
+			log.Error("schedule promoter: failed to promote reservation",
+				zap.String("monitor_id", m.ID), zap.Error(err))
+			continue
+		}
+		if !won {
+			continue
+		}
+
+		// The phase is already initializing; if Pod creation fails here the
+		// reconciler's missing-Pod pass recreates it on its next run.
+		if err := p.reconciler.CreateMonitorPod(ctx, m, p.internalAPIKey, p.webhookSigningKey, p.secretsName, p.internalKeyName, p.signingKeyName); err != nil {
+			log.Error("schedule promoter: failed to create pod for promoted reservation",
+				zap.String("monitor_id", m.ID), zap.Error(err))
+			continue
+		}
+		log.Info("promoted reservation", zap.String("monitor_id", m.ID))
+	}
+}

@@ -1,0 +1,152 @@
+package k8s
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/xpadev-net/youtube-stream-tracker/internal/model"
+)
+
+type fakeScheduleStore struct {
+	mu     sync.Mutex
+	phases map[string]model.MonitorStatus
+	mons   map[string]*model.Monitor
+}
+
+func newFakeScheduleStore(ms ...*model.Monitor) *fakeScheduleStore {
+	s := &fakeScheduleStore{phases: map[string]model.MonitorStatus{}, mons: map[string]*model.Monitor{}}
+	for _, m := range ms {
+		s.phases[m.ID] = m.Status
+		s.mons[m.ID] = m
+	}
+	return s
+}
+
+func (s *fakeScheduleStore) ListScheduled(context.Context) ([]*model.Monitor, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []*model.Monitor
+	for id, m := range s.mons {
+		if s.phases[id] == model.StatusScheduled {
+			out = append(out, m)
+		}
+	}
+	return out, nil
+}
+
+func (s *fakeScheduleStore) UpdateStatusWithCondition(_ context.Context, id string, cur, next model.MonitorStatus) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.phases[id] != cur {
+		return false, nil
+	}
+	s.phases[id] = next
+	return true, nil
+}
+
+type fakePodCreator struct {
+	created []string
+	err     error
+}
+
+func (f *fakePodCreator) CreateMonitorPod(_ context.Context, m *model.Monitor, _, _, _, _, _ string) error {
+	f.created = append(f.created, m.ID)
+	return f.err
+}
+
+func reservation(id string, start *time.Time) *model.Monitor {
+	return &model.Monitor{ID: id, Status: model.StatusScheduled, Config: model.MonitorConfig{ScheduledStartTime: start}}
+}
+
+func newTestPromoter(s scheduleStore, p podCreator, now time.Time) *SchedulePromoter {
+	sp := NewSchedulePromoter(s, p, 10*time.Minute, "k", "w", "sec", "ik", "sk")
+	sp.now = func() time.Time { return now }
+	return sp
+}
+
+func TestTickPromotesOnlyWithinLeadTime(t *testing.T) {
+	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	far := now.Add(time.Hour)
+	near := now.Add(5 * time.Minute)
+	past := now.Add(-time.Minute)
+	boundary := now.Add(10 * time.Minute)
+
+	st := newFakeScheduleStore(
+		reservation("far", &far),
+		reservation("near", &near),
+		reservation("past", &past),
+		reservation("boundary", &boundary),
+		reservation("nostart", nil),
+	)
+	pc := &fakePodCreator{}
+	sp := newTestPromoter(st, pc, now)
+
+	sp.tick(context.Background())
+
+	want := map[string]model.MonitorStatus{
+		"far": model.StatusScheduled, "near": model.StatusInitializing, "past": model.StatusInitializing,
+		"boundary": model.StatusInitializing, "nostart": model.StatusScheduled,
+	}
+	for id, w := range want {
+		if st.phases[id] != w {
+			t.Errorf("phase[%s] = %s, want %s", id, st.phases[id], w)
+		}
+	}
+	if len(pc.created) != 3 {
+		t.Errorf("pods created = %v, want 3 (near, past, boundary)", pc.created)
+	}
+}
+
+func TestTickPromotesExactlyOnce(t *testing.T) {
+	now := time.Now()
+	near := now.Add(time.Minute)
+	st := newFakeScheduleStore(reservation("m1", &near))
+	pc := &fakePodCreator{}
+	sp := newTestPromoter(st, pc, now)
+
+	sp.tick(context.Background())
+	sp.tick(context.Background())
+
+	if len(pc.created) != 1 {
+		t.Fatalf("pods created = %v, want exactly 1", pc.created)
+	}
+}
+
+func TestTickLostRaceCreatesNoPod(t *testing.T) {
+	now := time.Now()
+	near := now.Add(time.Minute)
+	m := reservation("m1", &near)
+	st := newFakeScheduleStore(m)
+	// ListScheduled sees it as scheduled, but another replica promotes it first.
+	racy := &racyStore{fakeScheduleStore: st}
+	pc := &fakePodCreator{}
+	newTestPromoter(racy, pc, now).tick(context.Background())
+
+	if len(pc.created) != 0 {
+		t.Fatalf("pods created = %v, want none when the transition was lost", pc.created)
+	}
+}
+
+type racyStore struct{ *fakeScheduleStore }
+
+func (r *racyStore) UpdateStatusWithCondition(ctx context.Context, id string, cur, next model.MonitorStatus) (bool, error) {
+	r.fakeScheduleStore.mu.Lock()
+	r.fakeScheduleStore.phases[id] = model.StatusInitializing
+	r.fakeScheduleStore.mu.Unlock()
+	return r.fakeScheduleStore.UpdateStatusWithCondition(ctx, id, cur, next)
+}
+
+func TestTickPodCreationFailureDoesNotStopOthers(t *testing.T) {
+	now := time.Now()
+	near := now.Add(time.Minute)
+	st := newFakeScheduleStore(reservation("a", &near), reservation("b", &near))
+	pc := &fakePodCreator{err: errors.New("boom")}
+	newTestPromoter(st, pc, now).tick(context.Background())
+
+	if len(pc.created) != 2 {
+		t.Fatalf("pod creation attempts = %v, want 2", pc.created)
+	}
+}
