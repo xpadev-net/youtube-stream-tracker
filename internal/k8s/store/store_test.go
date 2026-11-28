@@ -547,3 +547,24 @@ func TestUpdateMonitorRejectsNonScheduled(t *testing.T) {
 		t.Fatalf("err = %v, want ErrMonitorNotPatchable", err)
 	}
 }
+
+func TestCreateDetectsLegacyUnnormalizedDuplicate(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	if _, err := s.Create(ctx, CreateMonitorParams{
+		ID: "mon-legacy", StreamURL: "http://youtube.com/watch?v=dQw4w9WgXcQ",
+		CallbackURL: "https://example.com/cb", Config: model.DefaultMonitorConfig(),
+		InitialPhase: model.StatusInitializing,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	waitInCache(t, s, "mon-legacy")
+	_, err := s.Create(ctx, CreateMonitorParams{
+		ID: "mon-new", StreamURL: "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+		CallbackURL: "https://example.com/cb", Config: model.DefaultMonitorConfig(),
+		InitialPhase: model.StatusInitializing,
+	})
+	if !errors.Is(err, ErrDuplicateMonitor) {
+		t.Fatalf("err = %v, want ErrDuplicateMonitor", err)
+	}
+}

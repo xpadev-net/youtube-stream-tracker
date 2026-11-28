@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 	"time"
 
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
@@ -145,6 +146,30 @@ func StreamURLHash(streamURL string) string {
 	return hex.EncodeToString(sum[:])[:16]
 }
 
+const canonicalWatchPrefix = "https://www.youtube.com/watch?v="
+
+// duplicateLookupHashes returns the hashes to check for an existing monitor of
+// streamURL: its own, plus (for a canonical watch URL) the http/https and
+// www/non-www spellings that pre-normalization monitors may have been stored
+// under.
+func duplicateLookupHashes(streamURL, hash string) []string {
+	hashes := []string{hash}
+	id, ok := strings.CutPrefix(streamURL, canonicalWatchPrefix)
+	if !ok {
+		return hashes
+	}
+	for _, scheme := range []string{"https", "http"} {
+		for _, host := range []string{"www.youtube.com", "youtube.com"} {
+			v := scheme + "://" + host + "/watch?v=" + id
+			if v == streamURL {
+				continue
+			}
+			hashes = append(hashes, StreamURLHash(v))
+		}
+	}
+	return hashes
+}
+
 // CreateMonitorParams contains parameters for creating a monitor.
 type CreateMonitorParams struct {
 	ID           string
@@ -162,18 +187,22 @@ type CreateMonitorParams struct {
 func (s *Store) Create(ctx context.Context, p CreateMonitorParams) (*model.Monitor, error) {
 	hash := StreamURLHash(p.StreamURL)
 
-	existing, err := s.informer.GetIndexer().ByIndex(indexStreamURLHash, hash)
-	if err != nil {
-		return nil, fmt.Errorf("check duplicate stream URL: %w", err)
-	}
-	for _, obj := range existing {
-		u, ok := obj.(*unstructured.Unstructured)
-		if !ok {
-			continue
+	// Monitors created before the gateway normalized stream URLs may be stored
+	// under a scheme/www variant of the canonical URL; check those hashes too.
+	for _, h := range duplicateLookupHashes(p.StreamURL, hash) {
+		existing, err := s.informer.GetIndexer().ByIndex(indexStreamURLHash, h)
+		if err != nil {
+			return nil, fmt.Errorf("check duplicate stream URL: %w", err)
 		}
-		phase, found, _ := unstructured.NestedString(u.Object, "status", "phase")
-		if found && model.MonitorStatus(phase).IsActive() {
-			return nil, ErrDuplicateMonitor
+		for _, obj := range existing {
+			u, ok := obj.(*unstructured.Unstructured)
+			if !ok {
+				continue
+			}
+			phase, found, _ := unstructured.NestedString(u.Object, "status", "phase")
+			if found && model.MonitorStatus(phase).IsActive() {
+				return nil, ErrDuplicateMonitor
+			}
 		}
 	}
 

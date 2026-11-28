@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/gin-gonic/gin/binding"
 	"go.uber.org/zap"
 
 	"github.com/xpadev-net/youtube-stream-tracker/internal/httpapi"
@@ -41,8 +43,13 @@ const (
 // bindJSON reads the request body (capped at maxRequestBodyBytes) into obj. On
 // failure it writes the error response and returns false.
 func bindJSON(c *gin.Context, obj interface{}) bool {
-	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxRequestBodyBytes)
-	if err := c.ShouldBindJSON(obj); err != nil {
+	// Read the whole (capped) body first: decoding straight from the stream
+	// would stop after the first JSON value and let trailing padding through.
+	body, err := io.ReadAll(http.MaxBytesReader(c.Writer, c.Request.Body, maxRequestBodyBytes))
+	if err == nil {
+		err = binding.JSON.BindBody(body, obj)
+	}
+	if err != nil {
 		var tooLarge *http.MaxBytesError
 		if errors.As(err, &tooLarge) {
 			httpapi.RespondError(c, http.StatusRequestEntityTooLarge, httpapi.ErrCodePayloadTooLarge,

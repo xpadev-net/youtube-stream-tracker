@@ -469,6 +469,10 @@ func TestRequestBodyTooLarge(t *testing.T) {
 	big := `{"stream_url":"https://www.youtube.com/watch?v=dQw4w9WgXcQ","callback_url":"https://example.com","metadata":{"x":"` +
 		strings.Repeat("a", maxRequestBodyBytes) + `"}}`
 	id := ids.NewMonitorID()
+	padded := `{"stream_url":"x","callback_url":"y"}` + strings.Repeat(" ", maxRequestBodyBytes)
+	if w := doJSON(router, "POST", "/api/v1/monitors", padded); w.Code != http.StatusRequestEntityTooLarge {
+		t.Errorf("trailing padding: status %d, want 413", w.Code)
+	}
 	for _, tc := range []struct{ method, path string }{
 		{"POST", "/api/v1/monitors"},
 		{"PATCH", "/api/v1/monitors/" + id},
