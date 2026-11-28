@@ -209,3 +209,92 @@ func TestSender_Send_RetryTimestamp(t *testing.T) {
 		t.Errorf("X-Timestamp should be monotonic: first=%d second=%d", first, second)
 	}
 }
+
+func newStatusSender(statuses []int, calls *int) *Sender {
+	sender := NewSender("k")
+	sender.httpClient = &http.Client{Transport: &mockTransport{
+		roundTrip: func(req *http.Request) (*http.Response, error) {
+			idx := *calls
+			*calls++
+			code := statuses[len(statuses)-1]
+			if idx < len(statuses) {
+				code = statuses[idx]
+			}
+			return &http.Response{StatusCode: code, Body: io.NopCloser(bytes.NewBufferString("x"))}, nil
+		},
+	}}
+	return sender
+}
+
+func TestIsRetryableStatus(t *testing.T) {
+	tests := map[int]bool{
+		200: false, 301: false, 400: false, 401: false, 403: false, 404: false, 410: false,
+		408: true, 429: true, 500: true, 502: true, 503: true, 504: true,
+	}
+	for code, want := range tests {
+		if got := isRetryableStatus(code); got != want {
+			t.Errorf("isRetryableStatus(%d) = %v, want %v", code, got, want)
+		}
+	}
+}
+
+func TestSender_NoRetryOnPermanent4xx(t *testing.T) {
+	for _, code := range []int{400, 401, 404, 410} {
+		calls := 0
+		sender := newStatusSender([]int{code}, &calls)
+		result := sender.sendWithoutValidation(context.Background(), "http://localhost", &Payload{EventType: "t"})
+		if result.Success || result.Attempts != 1 || calls != 1 || result.StatusCode != code {
+			t.Errorf("code %d: success=%v attempts=%d calls=%d status=%d", code, result.Success, result.Attempts, calls, result.StatusCode)
+		}
+	}
+}
+
+func TestSender_RetryOn5xxAnd429(t *testing.T) {
+	for _, code := range []int{429, 503} {
+		calls := 0
+		sender := newStatusSender([]int{code, 200}, &calls)
+		result := sender.sendWithoutValidation(context.Background(), "http://localhost", &Payload{EventType: "t"})
+		if !result.Success || result.Attempts != 2 || calls != 2 {
+			t.Errorf("code %d: success=%v attempts=%d calls=%d", code, result.Success, result.Attempts, calls)
+		}
+	}
+}
+
+func TestSender_ExhaustsRetriesOn5xx(t *testing.T) {
+	calls := 0
+	sender := newStatusSender([]int{500}, &calls)
+	sender.maxRetries = 2
+	result := sender.sendWithoutValidation(context.Background(), "http://localhost", &Payload{EventType: "t"})
+	if result.Success || result.Attempts != 2 || calls != 2 {
+		t.Errorf("success=%v attempts=%d calls=%d", result.Success, result.Attempts, calls)
+	}
+}
+
+type countingBody struct {
+	n int
+}
+
+func (c *countingBody) Read(p []byte) (int, error) {
+	c.n += len(p)
+	for i := range p {
+		p[i] = 'a'
+	}
+	return len(p), nil
+}
+func (c *countingBody) Close() error { return nil }
+
+func TestSendOnce_LimitsDrain(t *testing.T) {
+	body := &countingBody{}
+	sender := NewSender("k")
+	sender.httpClient = &http.Client{Transport: &mockTransport{
+		roundTrip: func(req *http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: 200, Body: body}, nil
+		},
+	}}
+	if _, err := sender.sendOnce(context.Background(), "http://localhost", []byte("{}")); err != nil {
+		t.Fatal(err)
+	}
+	if body.n > maxDrainBytes+64<<10 {
+		t.Errorf("read %d bytes, expected about %d", body.n, maxDrainBytes)
+	}
+}
