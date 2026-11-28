@@ -257,6 +257,12 @@ func (w *Worker) waitingMode(ctx context.Context) error {
 			w.streamStatus = model.StreamStatusLive
 			w.mu.Unlock()
 
+			// Claim "monitoring" with the gateway BEFORE announcing the
+			// stream: the gateway's abandoned-reservation stop only applies
+			// to waiting monitors, so publishing the phase first means a
+			// slow stream.started delivery cannot get a live stream stopped.
+			w.claimMonitoring(ctx)
+
 			// Send stream started event
 			title := ""
 			if info != nil {
@@ -329,6 +335,25 @@ func (w *Worker) waitingMode(ctx context.Context) error {
 		log.Debug("stream not yet live, continuing to wait",
 			zap.String("live_status", liveStatus),
 		)
+	}
+}
+
+// claimMonitoring reports the monitoring phase to the gateway, retrying a few
+// times on failure. It is best effort: if every attempt fails the worker still
+// proceeds (monitoringMode reports the phase again).
+func (w *Worker) claimMonitoring(ctx context.Context) {
+	const attempts = 3
+	for i := 0; i < attempts; i++ {
+		err := w.callbackClient.ReportStatus(ctx, w.cfg.MonitorID, model.StatusMonitoring, nil)
+		if err == nil {
+			return
+		}
+		log.Warn("failed to claim monitoring phase", zap.Int("attempt", i+1), zap.Error(err))
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(time.Duration(i+1) * 200 * time.Millisecond):
+		}
 	}
 }
 

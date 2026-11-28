@@ -3,15 +3,18 @@ package k8s
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 
 	"github.com/xpadev-net/youtube-stream-tracker/internal/k8s/apis/streamtracker/v1alpha1"
 	"github.com/xpadev-net/youtube-stream-tracker/internal/k8s/store"
@@ -287,5 +290,108 @@ func TestStopAbandonedReservationsSkipsPromotionInFlight(t *testing.T) {
 
 	if got["a"] || len(tr.calls) != 0 || len(pods.deleted) != 0 {
 		t.Errorf("promotion in flight must be skipped: stopped=%v calls=%v deleted=%v", got["a"], tr.calls, pods.deleted)
+	}
+}
+
+func TestNewReconcilerCapsMissingPodGraceBelowTimeout(t *testing.T) {
+	short := NewReconciler(nil, nil, nil, "", 2*time.Second)
+	if short.missingPodGrace >= 2*time.Second {
+		t.Fatalf("grace %v must be well below a 2s timeout", short.missingPodGrace)
+	}
+	def := NewReconciler(nil, nil, nil, "", 30*time.Second)
+	if def.missingPodGrace != defaultMissingPodGrace {
+		t.Fatalf("grace = %v, want %v", def.missingPodGrace, defaultMissingPodGrace)
+	}
+}
+
+func createInitializingMonitor(t *testing.T, s *store.Store, id string) {
+	t.Helper()
+	ctx := context.Background()
+	if _, err := s.Create(ctx, store.CreateMonitorParams{
+		ID: id, StreamURL: "https://www.youtube.com/watch?v=" + id, CallbackURL: "https://example.com/cb",
+		Config: model.DefaultMonitorConfig(), InitialPhase: model.StatusInitializing,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if m, err := s.GetByID(ctx, id); err == nil && m.Status == model.StatusInitializing {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("monitor never appeared in cache")
+}
+
+// A Pod created during the missing-Pod grace (e.g. by another replica's
+// promoter or the create API) must not get its monitor marked as error.
+func TestReconcileStartupMissingPodCreatedDuringGraceStaysActive(t *testing.T) {
+	r, s, cs := newReconcileFixture(t, true)
+	r.missingPodGrace = 300 * time.Millisecond
+	createInitializingMonitor(t, s, "racy")
+
+	// The first live Pod GET reports NotFound and signals a goroutine to
+	// create the Pod (not from inside the reactor, which would re-enter the
+	// fake clientset). Only the post-grace re-check can then see it.
+	var gets atomic.Int32
+	firstGet := make(chan struct{})
+	cs.PrependReactor("get", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		if gets.Add(1) == 1 {
+			close(firstGet)
+			return true, nil, apierrors.NewNotFound(corev1.Resource("pods"), PodNamePrefix+"racy")
+		}
+		return false, nil, nil
+	})
+	go func() {
+		<-firstGet
+		addWorkerPod(t, cs, "racy")
+	}()
+
+	result, err := r.ReconcileStartup(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := gets.Load(); n < 2 {
+		t.Errorf("Pod GET count = %d, want the grace re-check to run (>= 2)", n)
+	}
+	if result.MissingPods != 0 {
+		t.Errorf("MissingPods = %d, want 0", result.MissingPods)
+	}
+	m, err := s.GetByID(context.Background(), "racy")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.Status != model.StatusInitializing {
+		t.Errorf("status = %s, want initializing", m.Status)
+	}
+}
+
+// A Pod that is still missing after the grace is flagged as before.
+func TestReconcileStartupMissingPodAfterGraceMarksError(t *testing.T) {
+	r, s, _ := newReconcileFixture(t, true)
+	r.missingPodGrace = 50 * time.Millisecond
+	createInitializingMonitor(t, s, "lost")
+
+	result, err := r.ReconcileStartup(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.MissingPods != 1 {
+		t.Errorf("MissingPods = %d, want 1", result.MissingPods)
+	}
+	// GetByID reads the informer cache, which lags the write; poll for it.
+	var got model.MonitorStatus
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if m, err := s.GetByID(context.Background(), "lost"); err == nil {
+			got = m.Status
+			if got == model.StatusError {
+				break
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got != model.StatusError {
+		t.Errorf("status = %s, want error", got)
 	}
 }
