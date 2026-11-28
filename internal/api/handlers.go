@@ -34,6 +34,17 @@ var validMonitorStatuses = map[model.MonitorStatus]bool{
 	model.StatusError:        true,
 }
 
+// listableMonitorStatuses is validMonitorStatuses plus "scheduled": clients
+// may filter the list by reservation, but workers must not be able to report
+// that phase through UpdateMonitorStatus.
+var listableMonitorStatuses = func() map[model.MonitorStatus]bool {
+	m := map[model.MonitorStatus]bool{model.StatusScheduled: true}
+	for k, v := range validMonitorStatuses {
+		m[k] = v
+	}
+	return m
+}()
+
 var validStreamStatuses = map[model.StreamStatus]bool{
 	model.StreamStatusUnknown:   true,
 	model.StreamStatusScheduled: true,
@@ -371,7 +382,7 @@ func (h *Handler) ListMonitors(c *gin.Context) {
 
 	if status := c.Query("status"); status != "" {
 		s := model.MonitorStatus(status)
-		if !validMonitorStatuses[s] {
+		if !listableMonitorStatuses[s] {
 			httpapi.RespondValidationError(c, "Invalid status value")
 			return
 		}
@@ -685,6 +696,10 @@ func (h *Handler) PatchMonitor(c *gin.Context) {
 				"Monitor is not in an active state and cannot be updated")
 			return
 		}
+		if errors.Is(err, store.ErrInvalidSchedule) {
+			httpapi.RespondError(c, http.StatusBadRequest, httpapi.ErrCodeInvalidConfig, err.Error())
+			return
+		}
 		log.Error("failed to update monitor", zap.Error(err))
 		httpapi.RespondInternalError(c, "Failed to update monitor")
 		return
@@ -719,10 +734,12 @@ func applyConfigOverrides(base model.MonitorConfig, overrides *MonitorConfigRequ
 		base.SilenceDBThreshold = *overrides.SilenceDBThreshold
 	}
 	if overrides.ScheduledStartTime != nil {
-		base.ScheduledStartTime = overrides.ScheduledStartTime
+		t := overrides.ScheduledStartTime.UTC().Truncate(time.Second)
+		base.ScheduledStartTime = &t
 	}
 	if overrides.ScheduledEndTime != nil {
-		base.ScheduledEndTime = overrides.ScheduledEndTime
+		t := overrides.ScheduledEndTime.UTC().Truncate(time.Second)
+		base.ScheduledEndTime = &t
 	}
 	if overrides.StartDelayToleranceSec != nil {
 		base.StartDelayToleranceSec = *overrides.StartDelayToleranceSec

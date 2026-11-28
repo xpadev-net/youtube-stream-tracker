@@ -12,7 +12,13 @@ After this change, a caller can register a stream slot ahead of time — the str
 
 ## Progress
 
-- [ ] Not started. Blocked on plan 1 (`docs/coding-agent/plans/01-streammonitor-crd-migration.md`) being complete.
+- [x] (2026-11-28) Plan 1 complete (merged).
+- [x] (2026-11-28) Unit A, foundation (steps 1-3): `scheduled_end_time`, `IsActive()` includes scheduled, `Store.ListScheduled`, `SCHEDULE_LEAD_TIME`, deferred Pod creation in `CreateMonitor`.
+- [ ] Unit B: `SchedulePromoter` (step 4).
+- [ ] Unit C: abandoned-reservation safety net (step 5).
+- [ ] Unit D: end-to-end validation on kind and docs.
+
+Rollout note: until unit B ships, a reservation (start more than the lead time away) is never promoted to a Pod. Deploy A, B and C together; do not release A alone.
 
 ## Surprises & Discoveries
 
