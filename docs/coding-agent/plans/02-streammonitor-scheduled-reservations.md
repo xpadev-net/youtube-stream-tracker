@@ -50,6 +50,7 @@ Rollout note: until unit B ships, a reservation (start more than the lead time a
 - Decision: The scheduled-promotion loop reuses the existing `ReconcileInterval` ticker cadence rather than introducing a third configurable interval.
   Rationale: same rationale as above — avoid config sprawl; the promotion check and the drift-reconciliation check are both cheap, infrequent, informer-cache-driven scans and there is no operational reason to run them at different cadences today.
   Date/Author: plan authored 2026-08-21, judgment call.
+  Amendment (2026-11-28, unit B): the tick interval is `min(ReconcileInterval, ScheduleLeadTime/2)` (floor 1s), and 1 minute when `RECONCILE_INTERVAL=0`, with the promoter always started. Reason: with the 5-minute default `ReconcileInterval`, a short `SCHEDULE_LEAD_TIME` (e.g. 30s) could fall entirely between two ticks and a worker would miss the stream start, and disabling periodic reconciliation must not leave reservations waiting forever. No new config value is introduced.
 
 ## Context and Orientation
 
