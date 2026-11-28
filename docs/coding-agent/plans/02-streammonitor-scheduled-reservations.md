@@ -14,7 +14,7 @@ After this change, a caller can register a stream slot ahead of time — the str
 
 - [x] (2026-11-28) Plan 1 complete (merged).
 - [x] (2026-11-28) Unit A, foundation (steps 1-3): `scheduled_end_time`, `IsActive()` includes scheduled, `Store.ListScheduled`, `SCHEDULE_LEAD_TIME`, deferred Pod creation in `CreateMonitor`.
-- [ ] Unit B: `SchedulePromoter` (step 4).
+- [x] (2026-11-28) Unit B: `SchedulePromoter` (`internal/k8s/schedule.go`, step 4) and its wiring in `cmd/gateway/main.go`, with unit tests against a fake store and Pod creator. Cluster checks (Concrete Steps 2-5) are not yet run; they belong to unit D.
 - [ ] Unit C: abandoned-reservation safety net (step 5).
 - [ ] Unit D: end-to-end validation on kind and docs.
 
@@ -24,6 +24,11 @@ Rollout note: until unit B ships, a reservation (start more than the lead time a
 
 - Unit C: the `waiting`→`monitoring` phase is published by the worker only after `stream.started` is delivered, so a stream that goes live right at `scheduled_end_time + ReconcileTimeout` can be stopped while that webhook is in flight. Closing it needs a worker change (claim `monitoring` before sending), which this plan excludes; left as a known narrow window.
 - Unit C: PATCH can extend `scheduled_end_time`, so the stop re-checks the live deadline on the same resourceVersion (`Store.StopExpiredReservation`).
+
+- Unit B: a failed `CreateMonitorPod` after the `scheduled → initializing` win would strand the reservation (the missing-Pod pass marks it `error`, and `ListScheduled` no longer returns it). The promoter now reverts the phase to `scheduled` on failure so the next tick retries.
+- Unit B: the promoter's tick interval is `min(ReconcileInterval, ScheduleLeadTime/2)` (and 1 minute when `RECONCILE_INTERVAL=0`) so a short lead time cannot fall between two ticks. This slightly refines the "reuse `ReconcileInterval`" decision.
+- Unit B: promotion uses `Store.TransitionStatus`, which returns the monitor from the same resourceVersion-checked write, and re-checks the start time against that live spec (a PATCH may have postponed it); the revert write uses a bounded context detached from cancellation so shutdown cannot strand a monitor in `initializing`.
+- Unit B: the missing-Pod pass in `reconcile.go` now confirms against the live API (`GetWorkerPod`) before marking a monitor `error`, because the Pod list is a snapshot and the phase is written before the Pod is created. For promotions, the promoter also marks the monitor in an in-process set (`Reconciler.MarkPromoting`) before changing its phase and clears it after Pod creation, and the missing-Pod pass skips marked monitors, closing the window within one gateway process. The synchronous `CreateMonitor` path and multi-replica gateways keep a small window; closing it fully needs a creation timestamp or grace period in status (follow-up).
 
 ## Decision Log
 
@@ -50,6 +55,8 @@ Rollout note: until unit B ships, a reservation (start more than the lead time a
 - Decision: The scheduled-promotion loop reuses the existing `ReconcileInterval` ticker cadence rather than introducing a third configurable interval.
   Rationale: same rationale as above — avoid config sprawl; the promotion check and the drift-reconciliation check are both cheap, infrequent, informer-cache-driven scans and there is no operational reason to run them at different cadences today.
   Date/Author: plan authored 2026-08-21, judgment call.
+  Amendment (2026-11-28, unit B): the tick interval is `min(ReconcileInterval, ScheduleLeadTime/2)` (floor 1s), and 1 minute when `RECONCILE_INTERVAL=0`, with the promoter always started. Reason: with the 5-minute default `ReconcileInterval`, a short `SCHEDULE_LEAD_TIME` (e.g. 30s) could fall entirely between two ticks and a worker would miss the stream start, and disabling periodic reconciliation must not leave reservations waiting forever. No new config value is introduced.
+  Date/Author: 2026-11-28, Claude (unit B implementation thread), judgment call during implementation.
 
 ## Context and Orientation
 
@@ -171,3 +178,5 @@ No new Go module dependencies are introduced by this plan (the fake dynamic clie
 Revision note (2026-11-28): Per user decision, `scheduled_end_time` is now only a deadline for a stream that never goes live; a `monitoring` (live) monitor is never stopped by it and runs until the stream ends or the caller stops it. Consequences reflected across the plan: (1) Decision Log entry added; (2) Step 5 now excludes `monitoring`, and takes expired reservations from `store.ListScheduled` rather than changing `GetActiveMonitors` (which would make the missing-Pod pass create Pods for reservations); (3) Step 5 now performs the conditional `UpdateStatusWithCondition(... → stopped)` first and deletes the Pod/sends the webhook only if it succeeds, because the cached phase may be stale (e.g. cached `waiting`, actually `monitoring`); (4) Concrete Steps gain an overrun check (step 7) that waits past `scheduled_end_time + ReconcileTimeout`; (5) Idempotence and Recovery no longer lists `monitoring → stopped`.
 
 Revision note (2026-11-28, unit C): Implementing step 5 surfaced two issues, recorded in Surprises & Discoveries. (1) The safety net now stops a reservation via `Store.StopExpiredReservation`, which re-checks the live `scheduledEndTime` on the same resourceVersion as the write, because `PATCH` can extend the deadline after the cache snapshot was taken. (2) A narrow window remains where a stream goes live right at `scheduled_end_time + ReconcileTimeout` while the worker is still delivering `stream.started` (phase not yet `monitoring`); closing it needs a worker change that this plan excludes, so it is left as a known limitation. Also, the orphan-Pod pass now confirms against the live StreamMonitor (`Store.IsActiveLive`) before deleting, since the snapshot can be stale relative to the schedule promoter.
+
+Revision note (2026-11-28, unit B): Progress marks unit B done; Surprises & Discoveries and the Decision Log record what implementation changed and why (revert on Pod-creation failure, tick interval `min(ReconcileInterval, ScheduleLeadTime/2)` with a 1 minute fallback and an always-on promoter, live-spec promotion via `TransitionStatus`, and the live Pod re-check in the missing-Pod pass). The constructor omits the plan's `endTimeTolerance` argument because the abandoned-reservation stop belongs to unit C.

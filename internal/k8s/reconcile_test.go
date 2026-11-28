@@ -52,7 +52,7 @@ func (f *fakePodDeleter) DeleteWorkerPod(_ context.Context, id string) error {
 	return nil
 }
 
-func reservation(id string, status model.MonitorStatus, end *time.Time) *model.Monitor {
+func reservationMonitor(id string, status model.MonitorStatus, end *time.Time) *model.Monitor {
 	return &model.Monitor{ID: id, Status: status, Config: model.MonitorConfig{ScheduledEndTime: end}}
 }
 
@@ -71,14 +71,14 @@ func TestStopAbandonedReservations(t *testing.T) {
 		live        model.MonitorStatus
 		wantStopped bool
 	}{
-		{"scheduled past end", reservation("a", model.StatusScheduled, &pastBeyondTolerance), model.StatusScheduled, true},
-		{"initializing past end", reservation("a", model.StatusInitializing, &pastBeyondTolerance), model.StatusInitializing, true},
-		{"waiting past end", reservation("a", model.StatusWaiting, &pastBeyondTolerance), model.StatusWaiting, true},
-		{"within tolerance", reservation("a", model.StatusScheduled, &pastWithinTolerance), model.StatusScheduled, false},
-		{"end in future", reservation("a", model.StatusScheduled, &future), model.StatusScheduled, false},
-		{"no end time", reservation("a", model.StatusWaiting, nil), model.StatusWaiting, false},
-		{"monitoring is skipped", reservation("a", model.StatusMonitoring, &pastBeyondTolerance), model.StatusMonitoring, false},
-		{"cached waiting but live monitoring", reservation("a", model.StatusWaiting, &pastBeyondTolerance), model.StatusMonitoring, false},
+		{"scheduled past end", reservationMonitor("a", model.StatusScheduled, &pastBeyondTolerance), model.StatusScheduled, true},
+		{"initializing past end", reservationMonitor("a", model.StatusInitializing, &pastBeyondTolerance), model.StatusInitializing, true},
+		{"waiting past end", reservationMonitor("a", model.StatusWaiting, &pastBeyondTolerance), model.StatusWaiting, true},
+		{"within tolerance", reservationMonitor("a", model.StatusScheduled, &pastWithinTolerance), model.StatusScheduled, false},
+		{"end in future", reservationMonitor("a", model.StatusScheduled, &future), model.StatusScheduled, false},
+		{"no end time", reservationMonitor("a", model.StatusWaiting, nil), model.StatusWaiting, false},
+		{"monitoring is skipped", reservationMonitor("a", model.StatusMonitoring, &pastBeyondTolerance), model.StatusMonitoring, false},
+		{"cached waiting but live monitoring", reservationMonitor("a", model.StatusWaiting, &pastBeyondTolerance), model.StatusMonitoring, false},
 	}
 
 	for _, tt := range tests {
@@ -123,7 +123,7 @@ func TestStopAbandonedReservationsMonitoringNeverTransitioned(t *testing.T) {
 	r := &Reconciler{timeout: time.Second}
 	tr := &fakeTransitioner{live: map[string]model.MonitorStatus{"a": model.StatusMonitoring}}
 
-	r.stopAbandonedReservations(context.Background(), []*model.Monitor{reservation("a", model.StatusMonitoring, &past)}, tr, &fakePodDeleter{}, now, &ReconcileResult{})
+	r.stopAbandonedReservations(context.Background(), []*model.Monitor{reservationMonitor("a", model.StatusMonitoring, &past)}, tr, &fakePodDeleter{}, now, &ReconcileResult{})
 
 	if len(tr.calls) != 0 {
 		t.Errorf("monitoring monitor must not even attempt a transition, got calls %v", tr.calls)
@@ -140,7 +140,7 @@ func TestStopAbandonedReservationsLiveDeadlineExtended(t *testing.T) {
 	}
 	pods := &fakePodDeleter{}
 
-	got := r.stopAbandonedReservations(context.Background(), []*model.Monitor{reservation("a", model.StatusScheduled, &cachedEnd)}, tr, pods, now, &ReconcileResult{})
+	got := r.stopAbandonedReservations(context.Background(), []*model.Monitor{reservationMonitor("a", model.StatusScheduled, &cachedEnd)}, tr, pods, now, &ReconcileResult{})
 
 	if got["a"] || tr.live["a"] != model.StatusScheduled || len(pods.deleted) != 0 {
 		t.Errorf("extended reservation must not be stopped: stopped=%v live=%s deleted=%v", got["a"], tr.live["a"], pods.deleted)
