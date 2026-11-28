@@ -54,7 +54,17 @@ type Reconciler struct {
 	// schedule promoter right now (phase already initializing, Pod not yet
 	// created). The missing-Pod pass skips them.
 	promoting sync.Map
+
+	// missingPodGrace is how long the missing-Pod pass waits before
+	// re-confirming a Pod that looks absent. It covers writers the in-process
+	// promoting set cannot see (another gateway replica's promoter, or the
+	// synchronous create API), which write the phase first and create the Pod
+	// right after.
+	missingPodGrace time.Duration
 }
+
+// defaultMissingPodGrace is the default value of Reconciler.missingPodGrace.
+const defaultMissingPodGrace = 3 * time.Second
 
 // MarkPromoting records that a Pod is about to be created for monitorID and
 // returns a func that clears the mark. Call it BEFORE moving the monitor out
@@ -77,6 +87,7 @@ func NewReconciler(k8sClient *Client, repo *store.Store, webhookSender *webhook.
 		webhookSender:            webhookSender,
 		reconciliationWebhookURL: reconciliationWebhookURL,
 		timeout:                  timeout,
+		missingPodGrace:          defaultMissingPodGrace,
 	}
 }
 
@@ -183,20 +194,54 @@ func (r *Reconciler) ReconcileStartup(ctx context.Context) (*ReconcileResult, er
 		delete(storeMonitors, id)
 	}
 
-	// Find missing pods: monitors in the store but no pod
+	// Find missing pods: monitors in the store but no pod. A monitor can
+	// legitimately be "initializing" without a Pod for a moment (the phase is
+	// written before the Pod is created, possibly by another gateway replica
+	// or the create API), so candidates are re-confirmed after a short grace.
+	type missingCandidate struct {
+		id      string
+		monitor *model.Monitor
+	}
+	var candidates []missingCandidate
 	for monitorID, monitor := range storeMonitors {
-		if !podMonitors[monitorID] {
-			// Checked before the live Pod lookup below: a promotion marks
-			// the monitor before changing its phase and unmarks only after
-			// the Pod exists, so if the mark is gone the live lookup sees it.
-			if _, inFlight := r.promoting.Load(monitorID); inFlight {
-				continue
-			}
+		if podMonitors[monitorID] {
+			continue
+		}
+		// Checked before the live Pod lookup below: a promotion marks
+		// the monitor before changing its phase and unmarks only after
+		// the Pod exists, so if the mark is gone the live lookup sees it.
+		if _, inFlight := r.promoting.Load(monitorID); inFlight {
+			continue
+		}
+		// The Pod list is a snapshot taken before this loop, so confirm
+		// against the live API before treating the Pod as missing.
+		livePod, err := r.k8sClient.GetWorkerPod(reconcileCtx, monitorID)
+		if err != nil {
+			result.Errors = append(result.Errors, fmt.Sprintf("get pod for %s: %v", monitorID, err))
+			continue
+		}
+		if livePod != nil {
+			continue
+		}
+		candidates = append(candidates, missingCandidate{id: monitorID, monitor: monitor})
+	}
 
-			// The Pod list is a snapshot taken before this loop. A Pod may
-			// have been created since (e.g. the schedule promoter or the
-			// create API sets the phase first, then creates the Pod), so
-			// confirm against the live API before declaring it missing.
+	if len(candidates) > 0 && r.missingPodGrace > 0 {
+		select {
+		case <-reconcileCtx.Done():
+			result.TimedOut = true
+			log.Warn("reconciliation timed out during missing pod grace")
+			return result, nil
+		case <-time.After(r.missingPodGrace):
+		}
+	}
+
+	for _, c := range candidates {
+		monitorID, monitor := c.id, c.monitor
+		if _, inFlight := r.promoting.Load(monitorID); inFlight {
+			continue
+		}
+		if r.missingPodGrace > 0 {
 			livePod, err := r.k8sClient.GetWorkerPod(reconcileCtx, monitorID)
 			if err != nil {
 				result.Errors = append(result.Errors, fmt.Sprintf("get pod for %s: %v", monitorID, err))
@@ -205,29 +250,31 @@ func (r *Reconciler) ReconcileStartup(ctx context.Context) (*ReconcileResult, er
 			if livePod != nil {
 				continue
 			}
+		}
 
-			result.MissingPods++
-			log.Warn("missing pod for active monitor",
-				zap.String("monitor_id", monitorID),
-				zap.String("status", string(monitor.Status)),
-			)
+		result.MissingPods++
+		log.Warn("missing pod for active monitor",
+			zap.String("monitor_id", monitorID),
+			zap.String("status", string(monitor.Status)),
+		)
 
-			// Update monitor status to error
-			updated, err := r.repo.UpdateStatusWithCondition(
-				reconcileCtx,
-				monitorID,
-				monitor.Status,
-				model.StatusError,
-			)
-			if err != nil {
-				result.Errors = append(result.Errors, fmt.Sprintf("update status for %s: %v", monitorID, err))
-				continue
-			}
+		// Update monitor status to error. The write is conditional on the
+		// status observed in the snapshot, so a monitor that has moved on
+		// (e.g. to monitoring) is left alone.
+		updated, err := r.repo.UpdateStatusWithCondition(
+			reconcileCtx,
+			monitorID,
+			monitor.Status,
+			model.StatusError,
+		)
+		if err != nil {
+			result.Errors = append(result.Errors, fmt.Sprintf("update status for %s: %v", monitorID, err))
+			continue
+		}
 
-			if updated {
-				// Send monitor.error webhook
-				r.sendErrorWebhook(monitor, "reconciliation_mismatch", "Pod not found during reconciliation")
-			}
+		if updated {
+			// Send monitor.error webhook
+			r.sendErrorWebhook(monitor, "reconciliation_mismatch", "Pod not found during reconciliation")
 		}
 	}
 

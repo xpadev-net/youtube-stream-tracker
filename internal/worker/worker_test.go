@@ -960,3 +960,60 @@ func TestAnalyzeLatestSegment_SameSequenceSameURL(t *testing.T) {
 		t.Fatalf("totalSegments after second call = %d, want 1 (should be skipped)", worker.totalSegments)
 	}
 }
+
+// orderRecordingCallback records ReportStatus calls into a shared event log.
+type orderRecordingCallback struct {
+	spyCallbackClient
+	log *[]string
+}
+
+func (o *orderRecordingCallback) ReportStatus(ctx context.Context, monitorID string, status model.MonitorStatus, update *StatusUpdate) error {
+	*o.log = append(*o.log, "report:"+string(status))
+	return nil
+}
+
+type orderRecordingSender struct {
+	log *[]string
+}
+
+func (o *orderRecordingSender) Send(ctx context.Context, url string, payload *webhook.Payload) *webhook.SendResult {
+	*o.log = append(*o.log, "webhook:"+string(payload.EventType))
+	return &webhook.SendResult{Success: true, Attempts: 1}
+}
+
+// The monitoring phase must be published before stream.started is delivered,
+// so the gateway's abandoned-reservation stop cannot hit a live stream.
+func TestWaitingModeClaimsMonitoringBeforeStreamStarted(t *testing.T) {
+	cfg := &config.WorkerConfig{
+		MonitorID:                  "mon-test",
+		StreamURL:                  "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+		CallbackURL:                "http://example.com",
+		InternalAPIKey:             "internal-key",
+		WebhookURL:                 "http://example.com",
+		WebhookSigningKey:          "signing-key",
+		WaitingModeInitialInterval: 10 * time.Second,
+		WaitingModeDelayedInterval: 10 * time.Second,
+	}
+	var events []string
+	ytdlpClient := &stubYtDlpClient{
+		isLive: true,
+		info:   &ytdlp.StreamInfo{Title: "t", LiveStatus: "is_live", IsLive: true},
+	}
+	worker := NewWorkerWithDeps(cfg, ytdlpClient, nil, nil, &orderRecordingSender{log: &events}, &orderRecordingCallback{log: &events})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := worker.waitingMode(ctx); err != nil {
+		t.Fatalf("waitingMode: %v", err)
+	}
+
+	want := []string{"report:waiting", "report:monitoring", "webhook:" + string(webhook.EventStreamStarted)}
+	if len(events) != len(want) {
+		t.Fatalf("events = %v, want %v", events, want)
+	}
+	for i := range want {
+		if events[i] != want[i] {
+			t.Fatalf("events = %v, want %v", events, want)
+		}
+	}
+}
