@@ -300,3 +300,72 @@ func TestNewReconcilerCapsMissingPodGraceBelowTimeout(t *testing.T) {
 		t.Fatalf("grace = %v, want %v", def.missingPodGrace, defaultMissingPodGrace)
 	}
 }
+
+func createInitializingMonitor(t *testing.T, s *store.Store, id string) {
+	t.Helper()
+	ctx := context.Background()
+	if _, err := s.Create(ctx, store.CreateMonitorParams{
+		ID: id, StreamURL: "https://www.youtube.com/watch?v=" + id, CallbackURL: "https://example.com/cb",
+		Config: model.DefaultMonitorConfig(), InitialPhase: model.StatusInitializing,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if m, err := s.GetByID(ctx, id); err == nil && m.Status == model.StatusInitializing {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("monitor never appeared in cache")
+}
+
+// A Pod created during the missing-Pod grace (e.g. by another replica's
+// promoter or the create API) must not get its monitor marked as error.
+func TestReconcileStartupMissingPodCreatedDuringGraceStaysActive(t *testing.T) {
+	r, s, cs := newReconcileFixture(t, true)
+	r.missingPodGrace = 300 * time.Millisecond
+	createInitializingMonitor(t, s, "racy")
+
+	go func() {
+		time.Sleep(60 * time.Millisecond)
+		addWorkerPod(t, cs, "racy")
+	}()
+
+	result, err := r.ReconcileStartup(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.MissingPods != 0 {
+		t.Errorf("MissingPods = %d, want 0", result.MissingPods)
+	}
+	m, err := s.GetByID(context.Background(), "racy")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.Status != model.StatusInitializing {
+		t.Errorf("status = %s, want initializing", m.Status)
+	}
+}
+
+// A Pod that is still missing after the grace is flagged as before.
+func TestReconcileStartupMissingPodAfterGraceMarksError(t *testing.T) {
+	r, s, _ := newReconcileFixture(t, true)
+	r.missingPodGrace = 50 * time.Millisecond
+	createInitializingMonitor(t, s, "lost")
+
+	result, err := r.ReconcileStartup(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.MissingPods != 1 {
+		t.Errorf("MissingPods = %d, want 1", result.MissingPods)
+	}
+	m, err := s.GetByID(context.Background(), "lost")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.Status != model.StatusError {
+		t.Errorf("status = %s, want error", m.Status)
+	}
+}
