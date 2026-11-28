@@ -267,8 +267,10 @@ func (c *Client) CreateWorkerPod(ctx context.Context, params CreatePodParams) (*
 		Spec: corev1.PodSpec{
 			// The worker never talks to the Kubernetes API; don't expose a token
 			// to a process that handles untrusted media.
-			AutomountServiceAccountToken:  boolPtr(false),
-			TerminationGracePeriodSeconds: int64Ptr(30),
+			AutomountServiceAccountToken: boolPtr(false),
+			// Budget on SIGTERM: in-flight analysis <=10s, stopped report <=5s,
+			// webhook flush <=20s (see internal/worker shutdown* constants).
+			TerminationGracePeriodSeconds: int64Ptr(60),
 			SecurityContext: &corev1.PodSecurityContext{
 				SeccompProfile: &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
 			},

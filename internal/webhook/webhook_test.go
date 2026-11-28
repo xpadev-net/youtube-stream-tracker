@@ -243,7 +243,7 @@ func TestSender_NoRetryOnPermanent4xx(t *testing.T) {
 		calls := 0
 		sender := newStatusSender([]int{code}, &calls)
 		result := sender.sendWithoutValidation(context.Background(), "http://localhost", &Payload{EventType: "t"})
-		if result.Success || result.Attempts != 1 || calls != 1 || result.StatusCode != code {
+		if result.Success || !result.Permanent || result.Attempts != 1 || calls != 1 || result.StatusCode != code {
 			t.Errorf("code %d: success=%v attempts=%d calls=%d status=%d", code, result.Success, result.Attempts, calls, result.StatusCode)
 		}
 	}
