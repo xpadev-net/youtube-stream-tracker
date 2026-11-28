@@ -111,7 +111,7 @@ func (a *Analyzer) runCommand(ctx context.Context, name string, args []string) (
 
 	err = cmd.Run()
 	if err != nil && errors.Is(cctx.Err(), context.DeadlineExceeded) {
-		err = fmt.Errorf("timed out after %s: %w", a.commandTimeout, context.DeadlineExceeded)
+		err = fmt.Errorf("command timed out (deadline exceeded): %w", context.DeadlineExceeded)
 	}
 	return outBuf.String(), errBuf.String(), err
 }

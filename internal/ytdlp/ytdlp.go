@@ -130,7 +130,7 @@ func (c *Client) run(ctx context.Context, name string, args []string) (stdout, s
 
 	err = cmd.Run()
 	if err != nil && errors.Is(cctx.Err(), context.DeadlineExceeded) {
-		err = fmt.Errorf("timed out after %s: %w", c.commandTimeout, context.DeadlineExceeded)
+		err = fmt.Errorf("command timed out (deadline exceeded): %w", context.DeadlineExceeded)
 	}
 	return outBuf.String(), errBuf.String(), err
 }
