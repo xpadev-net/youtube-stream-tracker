@@ -3,7 +3,10 @@ package validation
 import (
 	"context"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"testing"
+	"time"
 )
 
 func TestIsPrivateIP(t *testing.T) {
@@ -100,5 +103,48 @@ func TestValidateOutboundURL(t *testing.T) {
 				t.Errorf("err = %v, wantErr %v", err, tt.wantErr)
 			}
 		})
+	}
+}
+
+func TestPrivateOutboundForcedOverride(t *testing.T) {
+	const privateURL = "http://10.1.2.3:8080/hook"
+	t.Setenv(AllowPrivateOutboundEnv, "")
+	if err := ValidateOutboundURL(context.Background(), privateURL, false); err == nil {
+		t.Fatal("private ip must be rejected by default")
+	}
+	// Only the exact value "true" enables the override.
+	t.Setenv(AllowPrivateOutboundEnv, "1")
+	if err := ValidateOutboundURL(context.Background(), privateURL, false); err == nil {
+		t.Fatal("override must require the value \"true\"")
+	}
+	t.Setenv(AllowPrivateOutboundEnv, "true")
+	if err := ValidateOutboundURL(context.Background(), privateURL, false); err != nil {
+		t.Fatalf("override should allow private ip: %v", err)
+	}
+}
+
+func TestSafeHTTPClientPrivateOverride(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+
+	get := func() error {
+		resp, err := NewSafeHTTPClient(2 * time.Second).Get(srv.URL) // 127.0.0.1
+		if err == nil {
+			resp.Body.Close()
+		}
+		return err
+	}
+
+	for _, v := range []string{"", "1", "TRUE"} {
+		t.Setenv(AllowPrivateOutboundEnv, v)
+		if err := get(); err == nil {
+			t.Fatalf("loopback must be refused with %s=%q", AllowPrivateOutboundEnv, v)
+		}
+	}
+	t.Setenv(AllowPrivateOutboundEnv, "true")
+	if err := get(); err != nil {
+		t.Fatalf("loopback should be reachable with override: %v", err)
 	}
 }

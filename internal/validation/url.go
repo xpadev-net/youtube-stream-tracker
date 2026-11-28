@@ -7,11 +7,24 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"time"
 )
 
+// AllowPrivateOutboundEnv names an environment variable that, when set to
+// "true", disables the private-address (SSRF) checks for every outbound
+// request. It exists solely so the kind e2e suite can point webhooks and HLS
+// manifests at in-cluster services; never set it in production.
+const AllowPrivateOutboundEnv = "UNSAFE_ALLOW_PRIVATE_OUTBOUND"
+
+// PrivateOutboundForced reports whether AllowPrivateOutboundEnv is enabled.
+func PrivateOutboundForced() bool {
+	return os.Getenv(AllowPrivateOutboundEnv) == "true"
+}
+
 // ValidateOutboundURL validates that the URL is http/https and resolves to a public IP unless allowPrivate is true.
 func ValidateOutboundURL(ctx context.Context, rawURL string, allowPrivate bool) error {
+	allowPrivate = allowPrivate || PrivateOutboundForced()
 	parsed, err := url.Parse(rawURL)
 	if err != nil {
 		return fmt.Errorf("parse url: %w", err)
@@ -61,6 +74,7 @@ func NewSafeHTTPClient(timeout time.Duration) *http.Client {
 
 // NewSafeHTTPClientWithPrivate allows optionally permitting private IPs for trusted endpoints.
 func NewSafeHTTPClientWithPrivate(timeout time.Duration, allowPrivate bool) *http.Client {
+	allowPrivate = allowPrivate || PrivateOutboundForced()
 	dialer := &net.Dialer{Timeout: 10 * time.Second}
 	transport := &http.Transport{
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {

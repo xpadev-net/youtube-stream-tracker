@@ -85,6 +85,9 @@ spec:
                 secretKeyRef:
                   name: {{ .Values.existingSecrets.apiKeys | default (printf "%s-secrets" (include "stream-monitor.fullname" .)) }}
                   key: {{ .Values.existingSecrets.webhookSigningKeyKey | default "webhook-signing-key" }}
+            {{- with .Values.gateway.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
           resources:
             {{- toYaml .Values.gateway.resources | nindent 12 }}
       {{- with .Values.nodeSelector }}
