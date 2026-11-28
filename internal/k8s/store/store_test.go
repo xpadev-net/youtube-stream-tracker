@@ -353,4 +353,32 @@ func TestTransitionStatusReturnsLiveMonitor(t *testing.T) {
 	if m.Status != model.StatusInitializing || m.Config.ScheduledStartTime == nil || !m.Config.ScheduledStartTime.Equal(start) {
 		t.Errorf("returned monitor wrong: %+v", m)
 	}
+
+func TestStopExpiredReservation(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	now := time.Now()
+	past := now.Add(-time.Hour)
+	future := now.Add(time.Hour)
+
+	mk := func(id, url string, end time.Time) {
+		cfg := model.DefaultMonitorConfig()
+		cfg.ScheduledEndTime = &end
+		if _, err := s.Create(ctx, CreateMonitorParams{ID: id, StreamURL: url, CallbackURL: "https://example.com/cb", Config: cfg, InitialPhase: model.StatusScheduled}); err != nil {
+			t.Fatalf("Create(%s) error = %v", id, err)
+		}
+	}
+	mk("expired", "https://www.youtube.com/watch?v=exp", past)
+	mk("extended", "https://www.youtube.com/watch?v=ext", future)
+
+	if ok, err := s.StopExpiredReservation(ctx, "extended", model.StatusScheduled, now, time.Second); err != nil || ok {
+		t.Fatalf("extended deadline: got (%v, %v), want (false, nil)", ok, err)
+	}
+	if ok, err := s.StopExpiredReservation(ctx, "expired", model.StatusWaiting, now, time.Second); err != nil || ok {
+		t.Fatalf("phase mismatch: got (%v, %v), want (false, nil)", ok, err)
+	}
+	if ok, err := s.StopExpiredReservation(ctx, "expired", model.StatusScheduled, now, time.Second); err != nil || !ok {
+		t.Fatalf("expired: got (%v, %v), want (true, nil)", ok, err)
+	}
+	waitForStatus(t, s, "expired", model.StatusStopped)
 }

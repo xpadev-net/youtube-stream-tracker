@@ -316,7 +316,7 @@ func (r *Reconciler) sendReconcileWebhook(monitor *model.Monitor, payload *webho
 // statusTransitioner is the part of store.Store used by the
 // abandoned-reservation pass (an interface so tests can fake it).
 type statusTransitioner interface {
-	UpdateStatusWithCondition(ctx context.Context, id string, current, next model.MonitorStatus) (bool, error)
+	StopExpiredReservation(ctx context.Context, id string, current model.MonitorStatus, now time.Time, tolerance time.Duration) (bool, error)
 }
 
 // podDeleter is the part of Client used by the abandoned-reservation pass.
@@ -336,7 +336,8 @@ type podDeleter interface {
 // The cached phase may be stale (e.g. cached "waiting" while the worker has
 // already reported "monitoring"), so the Pod is deleted and the webhook sent
 // only after the conditional transition current→stopped succeeds against the
-// live object. It returns the IDs of the monitors it stopped.
+// live object, which also re-checks the live scheduled end time (a PATCH may
+// have extended it since the cache snapshot). It returns the IDs of the monitors it stopped.
 func (r *Reconciler) stopAbandonedReservations(ctx context.Context, monitors []*model.Monitor, transitioner statusTransitioner, pods podDeleter, now time.Time, result *ReconcileResult) map[string]bool {
 	stopped := make(map[string]bool)
 	for _, m := range monitors {
@@ -350,7 +351,7 @@ func (r *Reconciler) stopAbandonedReservations(ctx context.Context, monitors []*
 			continue
 		}
 
-		updated, err := transitioner.UpdateStatusWithCondition(ctx, m.ID, m.Status, model.StatusStopped)
+		updated, err := transitioner.StopExpiredReservation(ctx, m.ID, m.Status, now, r.timeout)
 		if err != nil {
 			result.Errors = append(result.Errors, fmt.Sprintf("stop abandoned reservation %s: %v", m.ID, err))
 			continue

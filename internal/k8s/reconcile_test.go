@@ -12,19 +12,25 @@ import (
 // fakeTransitioner simulates the live phase of each monitor, independent of
 // the (possibly stale) phase carried by the cached *model.Monitor.
 type fakeTransitioner struct {
-	mu    sync.Mutex
-	live  map[string]model.MonitorStatus
-	calls []string
+	mu   sync.Mutex
+	live map[string]model.MonitorStatus
+	// liveEnd, if set for an id, is the live scheduled end time (which may
+	// differ from the cached one if a PATCH extended it).
+	liveEnd map[string]time.Time
+	calls   []string
 }
 
-func (f *fakeTransitioner) UpdateStatusWithCondition(_ context.Context, id string, current, next model.MonitorStatus) (bool, error) {
+func (f *fakeTransitioner) StopExpiredReservation(_ context.Context, id string, current model.MonitorStatus, now time.Time, tolerance time.Duration) (bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.calls = append(f.calls, id)
 	if f.live[id] != current {
 		return false, nil
 	}
-	f.live[id] = next
+	if end, ok := f.liveEnd[id]; ok && !now.After(end.Add(tolerance)) {
+		return false, nil
+	}
+	f.live[id] = model.StatusStopped
 	return true, nil
 }
 
@@ -112,5 +118,22 @@ func TestStopAbandonedReservationsMonitoringNeverTransitioned(t *testing.T) {
 
 	if len(tr.calls) != 0 {
 		t.Errorf("monitoring monitor must not even attempt a transition, got calls %v", tr.calls)
+	}
+}
+
+func TestStopAbandonedReservationsLiveDeadlineExtended(t *testing.T) {
+	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	cachedEnd := now.Add(-time.Hour)
+	r := &Reconciler{timeout: 30 * time.Second}
+	tr := &fakeTransitioner{
+		live:    map[string]model.MonitorStatus{"a": model.StatusScheduled},
+		liveEnd: map[string]time.Time{"a": now.Add(time.Hour)}, // extended by PATCH
+	}
+	pods := &fakePodDeleter{}
+
+	got := r.stopAbandonedReservations(context.Background(), []*model.Monitor{reservation("a", model.StatusScheduled, &cachedEnd)}, tr, pods, now, &ReconcileResult{})
+
+	if got["a"] || tr.live["a"] != model.StatusScheduled || len(pods.deleted) != 0 {
+		t.Errorf("extended reservation must not be stopped: stopped=%v live=%s deleted=%v", got["a"], tr.live["a"], pods.deleted)
 	}
 }

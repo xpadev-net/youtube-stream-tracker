@@ -22,7 +22,8 @@ Rollout note: until unit B ships, a reservation (start more than the lead time a
 
 ## Surprises & Discoveries
 
-(none yet — update this section as implementation proceeds)
+- Unit C: the `waiting`→`monitoring` phase is published by the worker only after `stream.started` is delivered, so a stream that goes live right at `scheduled_end_time + ReconcileTimeout` can be stopped while that webhook is in flight. Closing it needs a worker change (claim `monitoring` before sending), which this plan excludes; left as a known narrow window.
+- Unit C: PATCH can extend `scheduled_end_time`, so the stop re-checks the live deadline on the same resourceVersion (`Store.StopExpiredReservation`).
 
 ## Decision Log
 
