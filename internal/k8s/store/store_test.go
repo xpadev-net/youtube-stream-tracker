@@ -255,3 +255,50 @@ func TestListNegativeOffsetDoesNotPanic(t *testing.T) {
 		t.Fatalf("len(monitors) = %d, want 1", len(monitors))
 	}
 }
+
+func TestScheduledReservation(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+
+	start := time.Now().Add(time.Hour).UTC().Truncate(time.Second)
+	end := start.Add(time.Hour)
+	cfg := model.DefaultMonitorConfig()
+	cfg.ScheduledStartTime = &start
+	cfg.ScheduledEndTime = &end
+
+	m, err := s.Create(ctx, CreateMonitorParams{
+		ID:           "mon-sched",
+		StreamURL:    "https://www.youtube.com/watch?v=sched",
+		CallbackURL:  "https://example.com/cb",
+		Config:       cfg,
+		InitialPhase: model.StatusScheduled,
+	})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if m.Config.ScheduledEndTime == nil || !m.Config.ScheduledEndTime.Equal(end) {
+		t.Fatalf("ScheduledEndTime not round-tripped: %v", m.Config.ScheduledEndTime)
+	}
+	waitForStatus(t, s, "mon-sched", model.StatusScheduled)
+
+	list, err := s.ListScheduled(ctx)
+	if err != nil || len(list) != 1 || list[0].ID != "mon-sched" {
+		t.Fatalf("ListScheduled = %v, %v", list, err)
+	}
+	active, _ := s.GetActiveMonitors(ctx)
+	if len(active) != 0 {
+		t.Errorf("GetActiveMonitors must exclude scheduled, got %d", len(active))
+	}
+	if n, _ := s.CountActiveMonitors(ctx); n != 1 {
+		t.Errorf("CountActiveMonitors = %d, want 1", n)
+	}
+	// A reservation blocks a duplicate for the same stream URL.
+	_, err = s.Create(ctx, CreateMonitorParams{
+		ID: "mon-dup", StreamURL: "https://www.youtube.com/watch?v=sched",
+		CallbackURL: "https://example.com/cb", Config: model.DefaultMonitorConfig(),
+		InitialPhase: model.StatusInitializing,
+	})
+	if !errors.Is(err, ErrDuplicateMonitor) {
+		t.Errorf("duplicate err = %v, want ErrDuplicateMonitor", err)
+	}
+}

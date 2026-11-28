@@ -58,10 +58,13 @@ type Handler struct {
 	secretsName                string
 	internalAPIKeySecretKey    string
 	webhookSigningKeySecretKey string
+	// scheduleLeadTime: reservations whose scheduled_start_time is further
+	// away than this get no Pod until the SchedulePromoter promotes them.
+	scheduleLeadTime time.Duration
 }
 
 // NewHandler creates a new API handler.
-func NewHandler(repo *store.Store, maxMonitors int, reconciler *k8s.Reconciler, internalAPIKey, webhookSigningKey, secretsName, internalAPIKeySecretKey, webhookSigningKeySecretKey string) *Handler {
+func NewHandler(repo *store.Store, maxMonitors int, reconciler *k8s.Reconciler, internalAPIKey, webhookSigningKey, secretsName, internalAPIKeySecretKey, webhookSigningKeySecretKey string, scheduleLeadTime time.Duration) *Handler {
 	return &Handler{
 		repo:                       repo,
 		maxMonitors:                maxMonitors,
@@ -71,6 +74,7 @@ func NewHandler(repo *store.Store, maxMonitors int, reconciler *k8s.Reconciler, 
 		secretsName:                secretsName,
 		internalAPIKeySecretKey:    internalAPIKeySecretKey,
 		webhookSigningKeySecretKey: webhookSigningKeySecretKey,
+		scheduleLeadTime:           scheduleLeadTime,
 	}
 }
 
@@ -89,6 +93,7 @@ type MonitorConfigRequest struct {
 	SilenceThresholdSec    *int       `json:"silence_threshold_sec,omitempty"`
 	SilenceDBThreshold     *float64   `json:"silence_db_threshold,omitempty"`
 	ScheduledStartTime     *time.Time `json:"scheduled_start_time,omitempty"`
+	ScheduledEndTime       *time.Time `json:"scheduled_end_time,omitempty"`
 	StartDelayToleranceSec *int       `json:"start_delay_tolerance_sec,omitempty"`
 }
 
@@ -150,6 +155,15 @@ func (h *Handler) CreateMonitor(c *gin.Context) {
 		metadata, _ = json.Marshal(req.Metadata)
 	}
 
+	// A far-future scheduled_start_time makes this a reservation: no Pod is
+	// created now; the SchedulePromoter promotes it once the start time is
+	// within scheduleLeadTime. Otherwise behavior is unchanged.
+	initialPhase := model.StatusInitializing
+	deferPodCreation := config.ScheduledStartTime != nil && config.ScheduledStartTime.Sub(time.Now()) > h.scheduleLeadTime
+	if deferPodCreation {
+		initialPhase = model.StatusScheduled
+	}
+
 	// Create monitor
 	monitorID := ids.NewMonitorID()
 	monitor, err := h.repo.Create(c.Request.Context(), store.CreateMonitorParams{
@@ -158,7 +172,7 @@ func (h *Handler) CreateMonitor(c *gin.Context) {
 		CallbackURL:  req.CallbackURL,
 		Config:       config,
 		Metadata:     metadata,
-		InitialPhase: model.StatusInitializing,
+		InitialPhase: initialPhase,
 	})
 	if err != nil {
 		if errors.Is(err, store.ErrDuplicateMonitor) {
@@ -175,6 +189,15 @@ func (h *Handler) CreateMonitor(c *gin.Context) {
 		zap.String("monitor_id", monitor.ID),
 		zap.String("stream_url", monitor.StreamURL),
 	)
+
+	if deferPodCreation {
+		httpapi.RespondCreated(c, CreateMonitorResponse{
+			MonitorID: monitor.ID,
+			Status:    string(monitor.Status),
+			CreatedAt: monitor.CreatedAt.Format(time.RFC3339),
+		})
+		return
+	}
 
 	if h.reconciler == nil {
 		log.Error("k8s reconciler not configured")
@@ -697,6 +720,9 @@ func applyConfigOverrides(base model.MonitorConfig, overrides *MonitorConfigRequ
 	}
 	if overrides.ScheduledStartTime != nil {
 		base.ScheduledStartTime = overrides.ScheduledStartTime
+	}
+	if overrides.ScheduledEndTime != nil {
+		base.ScheduledEndTime = overrides.ScheduledEndTime
 	}
 	if overrides.StartDelayToleranceSec != nil {
 		base.StartDelayToleranceSec = *overrides.StartDelayToleranceSec

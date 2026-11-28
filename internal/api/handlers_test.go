@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/xpadev-net/youtube-stream-tracker/internal/ids"
@@ -66,7 +67,7 @@ func TestIsValidYouTubeWatchURL(t *testing.T) {
 
 func TestNewHandler(t *testing.T) {
 	repo := &store.Store{}
-	handler := NewHandler(repo, 50, nil, "internal-key", "signing-key", "stream-monitor-secrets", "internal-api-key", "webhook-signing-key")
+	handler := NewHandler(repo, 50, nil, "internal-key", "signing-key", "stream-monitor-secrets", "internal-api-key", "webhook-signing-key", 10*time.Minute)
 
 	if handler.repo != repo {
 		t.Error("NewHandler() repo not set correctly")
@@ -115,7 +116,7 @@ func TestCreateMonitorRequest(t *testing.T) {
 func TestUpdateMonitorStatusValidation(t *testing.T) {
 	// Setup a handler with a fake repo that returns stats
 	repo := &store.Store{}
-	handler := NewHandler(repo, 50, nil, "internal-key", "signing-key", "stream-monitor-secrets", "internal-api-key", "webhook-signing-key")
+	handler := NewHandler(repo, 50, nil, "internal-key", "signing-key", "stream-monitor-secrets", "internal-api-key", "webhook-signing-key", 10*time.Minute)
 
 	router := setupTestRouter()
 	router.PUT("/internal/v1/monitors/:monitor_id/status", handler.UpdateMonitorStatus)
@@ -301,7 +302,7 @@ func TestHandlerStructure(t *testing.T) {
 	router := setupTestRouter()
 	repo := &store.Store{}
 
-	handler := NewHandler(repo, 50, nil, "test-key", "test-signing-key", "stream-monitor-secrets", "internal-api-key", "webhook-signing-key")
+	handler := NewHandler(repo, 50, nil, "test-key", "test-signing-key", "stream-monitor-secrets", "internal-api-key", "webhook-signing-key", 10*time.Minute)
 
 	// Test that handler can be used in a route
 	router.GET("/test", func(c *gin.Context) {
@@ -321,7 +322,7 @@ func TestHandlerStructure(t *testing.T) {
 
 // TestDeleteMonitorInvalidID tests that DeleteMonitor returns 404 for invalid monitor IDs.
 func TestDeleteMonitorInvalidID(t *testing.T) {
-	handler := NewHandler(&store.Store{}, 50, nil, "key", "sign", "secrets", "ak", "sk")
+	handler := NewHandler(&store.Store{}, 50, nil, "key", "sign", "secrets", "ak", "sk", 10*time.Minute)
 	router := setupTestRouter()
 	router.DELETE("/api/v1/monitors/:monitor_id", handler.DeleteMonitor)
 
