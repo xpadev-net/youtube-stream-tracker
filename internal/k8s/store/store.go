@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 	"time"
 
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
@@ -41,6 +42,11 @@ var (
 	ErrMonitorNotFound  = errors.New("monitor not found")
 	ErrDuplicateMonitor = errors.New("duplicate monitor for stream URL")
 	ErrMonitorNotActive = errors.New("monitor is not in an active state")
+	// ErrMonitorNotPatchable means the monitor is active but already has a
+	// worker Pod whose env (WEBHOOK_URL/CONFIG_JSON) was fixed at creation, so
+	// a spec change would silently not take effect. Only "scheduled"
+	// reservations (no Pod yet) can be patched.
+	ErrMonitorNotPatchable = errors.New("monitor already has a running worker and cannot be patched")
 	// ErrInvalidSchedule means the live spec would end up with
 	// scheduledEndTime not after scheduledStartTime.
 	ErrInvalidSchedule = errors.New("scheduled_end_time must be after scheduled_start_time")
@@ -140,6 +146,30 @@ func StreamURLHash(streamURL string) string {
 	return hex.EncodeToString(sum[:])[:16]
 }
 
+const canonicalWatchPrefix = "https://www.youtube.com/watch?v="
+
+// duplicateLookupHashes returns the hashes to check for an existing monitor of
+// streamURL: its own, plus (for a canonical watch URL) the http/https and
+// www/non-www spellings that pre-normalization monitors may have been stored
+// under.
+func duplicateLookupHashes(streamURL, hash string) []string {
+	hashes := []string{hash}
+	id, ok := strings.CutPrefix(streamURL, canonicalWatchPrefix)
+	if !ok {
+		return hashes
+	}
+	for _, scheme := range []string{"https", "http"} {
+		for _, host := range []string{"www.youtube.com", "youtube.com"} {
+			v := scheme + "://" + host + "/watch?v=" + id
+			if v == streamURL {
+				continue
+			}
+			hashes = append(hashes, StreamURLHash(v))
+		}
+	}
+	return hashes
+}
+
 // CreateMonitorParams contains parameters for creating a monitor.
 type CreateMonitorParams struct {
 	ID           string
@@ -157,18 +187,22 @@ type CreateMonitorParams struct {
 func (s *Store) Create(ctx context.Context, p CreateMonitorParams) (*model.Monitor, error) {
 	hash := StreamURLHash(p.StreamURL)
 
-	existing, err := s.informer.GetIndexer().ByIndex(indexStreamURLHash, hash)
-	if err != nil {
-		return nil, fmt.Errorf("check duplicate stream URL: %w", err)
-	}
-	for _, obj := range existing {
-		u, ok := obj.(*unstructured.Unstructured)
-		if !ok {
-			continue
+	// Monitors created before the gateway normalized stream URLs may be stored
+	// under a scheme/www variant of the canonical URL; check those hashes too.
+	for _, h := range duplicateLookupHashes(p.StreamURL, hash) {
+		existing, err := s.informer.GetIndexer().ByIndex(indexStreamURLHash, h)
+		if err != nil {
+			return nil, fmt.Errorf("check duplicate stream URL: %w", err)
 		}
-		phase, found, _ := unstructured.NestedString(u.Object, "status", "phase")
-		if found && model.MonitorStatus(phase).IsActive() {
-			return nil, ErrDuplicateMonitor
+		for _, obj := range existing {
+			u, ok := obj.(*unstructured.Unstructured)
+			if !ok {
+				continue
+			}
+			phase, found, _ := unstructured.NestedString(u.Object, "status", "phase")
+			if found && model.MonitorStatus(phase).IsActive() {
+				return nil, ErrDuplicateMonitor
+			}
 		}
 	}
 
@@ -837,9 +871,11 @@ type UpdateMonitorParams struct {
 	Config      *model.MonitorConfig
 }
 
-// UpdateMonitor updates an active monitor's spec.callbackURL and/or spec
+// UpdateMonitor updates a scheduled reservation's spec.callbackURL and/or spec
 // config fields. Returns ErrMonitorNotFound if the monitor doesn't exist,
-// or ErrMonitorNotActive if it exists but isn't in an active state. Retries
+// ErrMonitorNotActive if it isn't in an active state, or ErrMonitorNotPatchable
+// if it is active but past "scheduled" (its worker Pod's env is fixed, so the
+// change would never reach the worker). Retries
 // on a conflicting concurrent write (see UpdateStatus's comment), re-reading
 // the live object — and re-checking it is still active — on every attempt.
 func (s *Store) UpdateMonitor(ctx context.Context, id string, p UpdateMonitorParams) (*model.Monitor, error) {
@@ -856,6 +892,9 @@ func (s *Store) UpdateMonitor(ctx context.Context, id string, p UpdateMonitorPar
 		}
 		if !found || !model.MonitorStatus(phase).IsActive() {
 			return ErrMonitorNotActive
+		}
+		if model.MonitorStatus(phase) != model.StatusScheduled {
+			return ErrMonitorNotPatchable
 		}
 
 		if p.CallbackURL != nil {
@@ -918,8 +957,8 @@ func (s *Store) UpdateMonitor(ctx context.Context, id string, p UpdateMonitorPar
 		return nil
 	})
 	if err != nil {
-		if errors.Is(err, ErrMonitorNotActive) {
-			return nil, ErrMonitorNotActive
+		if errors.Is(err, ErrMonitorNotActive) || errors.Is(err, ErrMonitorNotPatchable) {
+			return nil, err
 		}
 		if errors.Is(err, ErrInvalidSchedule) {
 			return nil, ErrInvalidSchedule

@@ -189,7 +189,7 @@ func main() {
 		v1.GET("/monitors", httpapi.RateLimit(100, time.Minute), handler.ListMonitors)
 		v1.GET("/monitors/:monitor_id", httpapi.RateLimit(100, time.Minute), handler.GetMonitor)
 		v1.PATCH("/monitors/:monitor_id", httpapi.RateLimit(25, time.Minute), handler.PatchMonitor)
-		v1.DELETE("/monitors/:monitor_id", handler.DeleteMonitor)
+		v1.DELETE("/monitors/:monitor_id", httpapi.RateLimit(25, time.Minute), handler.DeleteMonitor)
 	}
 
 	// Internal API (internal API key auth required)
