@@ -129,6 +129,35 @@ func main() {
 		go reconciler.RunPeriodic(reconcileCtx, cfg.ReconcileInterval)
 	}
 
+	// Start the schedule promoter: promotes reservations to Pod-backed
+	// monitors once their scheduled start time is within the lead time. It
+	// runs independently of periodic reconciliation (RECONCILE_INTERVAL=0
+	// must not leave reservations waiting forever). Its tick cadence reuses
+	// ReconcileInterval, but is capped at half the lead time so a short lead
+	// time cannot be skipped entirely between two ticks.
+	promoterInterval := cfg.ReconcileInterval
+	if promoterInterval <= 0 {
+		promoterInterval = time.Minute
+	}
+	if half := cfg.ScheduleLeadTime / 2; half > 0 && half < promoterInterval {
+		promoterInterval = half
+	}
+	if promoterInterval < time.Second {
+		promoterInterval = time.Second
+	}
+	promoterCtx, promoterCancel := context.WithCancel(context.Background())
+	schedulePromoter := k8s.NewSchedulePromoter(
+		monitorStore,
+		reconciler,
+		cfg.ScheduleLeadTime,
+		cfg.InternalAPIKey,
+		cfg.WebhookSigningKey,
+		cfg.GatewaySecretsName,
+		cfg.GatewayInternalAPIKeySecretKey,
+		cfg.GatewayWebhookSigningKeySecretKey,
+	)
+	go schedulePromoter.RunPeriodic(promoterCtx, promoterInterval)
+
 	// Set Gin mode based on environment
 	if cfg.Environment == "production" {
 		gin.SetMode(gin.ReleaseMode)
@@ -192,6 +221,9 @@ func main() {
 	if reconcileCancel != nil {
 		reconcileCancel()
 	}
+
+	// Stop schedule promoter
+	promoterCancel()
 
 	// Graceful shutdown
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
