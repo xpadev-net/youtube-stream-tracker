@@ -382,3 +382,24 @@ func TestStopExpiredReservation(t *testing.T) {
 	}
 	waitForStatus(t, s, "expired", model.StatusStopped)
 }
+
+func TestIsActiveLive(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+
+	if ok, err := s.IsActiveLive(ctx, "missing"); err != nil || ok {
+		t.Fatalf("missing: got (%v, %v), want (false, nil)", ok, err)
+	}
+	if _, err := s.Create(ctx, CreateMonitorParams{ID: "live-1", StreamURL: "https://www.youtube.com/watch?v=live1", CallbackURL: "https://example.com/cb", Config: model.DefaultMonitorConfig(), InitialPhase: model.StatusInitializing}); err != nil {
+		t.Fatalf("Create() error = %v", err)
+	}
+	if ok, err := s.IsActiveLive(ctx, "live-1"); err != nil || !ok {
+		t.Fatalf("initializing: got (%v, %v), want (true, nil)", ok, err)
+	}
+	if err := s.UpdateStatus(ctx, "live-1", model.StatusStopped); err != nil {
+		t.Fatalf("UpdateStatus() error = %v", err)
+	}
+	if ok, err := s.IsActiveLive(ctx, "live-1"); err != nil || ok {
+		t.Fatalf("stopped: got (%v, %v), want (false, nil)", ok, err)
+	}
+}

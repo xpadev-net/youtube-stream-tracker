@@ -203,6 +203,18 @@ func (r *Reconciler) ReconcileStartup(ctx context.Context) (*ReconcileResult, er
 
 		monitor, exists := storeMonitors[monitorID]
 		if !exists {
+			// The snapshot may be stale (e.g. the schedule promoter created
+			// this Pod after the snapshot was taken), so confirm against the
+			// live StreamMonitor before treating the Pod as orphaned.
+			active, err := r.repo.IsActiveLive(reconcileCtx, monitorID)
+			if err != nil {
+				result.Errors = append(result.Errors, fmt.Sprintf("live check for pod %s: %v", monitorID, err))
+				continue
+			}
+			if active {
+				continue
+			}
+
 			// Orphaned pod: no corresponding monitor in the store
 			result.OrphanedPods++
 			log.Warn("orphaned pod found",

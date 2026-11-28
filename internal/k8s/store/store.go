@@ -454,6 +454,25 @@ func (s *Store) TransitionStatus(ctx context.Context, id string, current, next m
 	return toMonitor(sm), true, nil
 }
 
+// IsActiveLive reports, from a fresh live read (not the informer cache),
+// whether a StreamMonitor with the given id exists and is in an active
+// phase. Callers use it to re-check a stale snapshot before a destructive
+// action such as deleting a Pod that appears to have no owning monitor.
+func (s *Store) IsActiveLive(ctx context.Context, id string) (bool, error) {
+	live, err := s.getLive(ctx, id)
+	if err != nil {
+		if errors.Is(err, ErrMonitorNotFound) {
+			return false, nil
+		}
+		return false, err
+	}
+	phase, _, err := unstructured.NestedString(live.Object, "status", "phase")
+	if err != nil {
+		return false, fmt.Errorf("read current phase: %w", err)
+	}
+	return model.MonitorStatus(phase).IsActive(), nil
+}
+
 // StopExpiredReservation moves a monitor from current to stopped only if,
 // on the live object, both the phase still equals current AND
 // spec.scheduledEndTime + tolerance is before now. The deadline is re-checked
