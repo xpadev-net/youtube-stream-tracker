@@ -29,7 +29,10 @@ gateway:
   # rollout, old Gateway replicas still reject derived tokens. To avoid lost
   # callbacks, first `helm upgrade` with legacyWorkerInternalKey=true (new
   # workers keep getting the master key), then once all Gateways run the new
-  # version upgrade again with it set back to false. Default false.
+  # version upgrade again with it set back to false. Requires
+  # allowLegacyInternalKey=true as well (workers holding the master key are
+  # otherwise rejected); keep both true until all such workers have exited.
+  # Default false.
   legacyWorkerInternalKey: false
   resources:
     limits:

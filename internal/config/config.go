@@ -166,6 +166,9 @@ func LoadGatewayConfig() (*GatewayConfig, error) {
 	if cfg.WebhookSigningKey == "" {
 		l.errs = append(l.errs, "WEBHOOK_SIGNING_KEY is required")
 	}
+	if cfg.LegacyWorkerKey && !cfg.AllowLegacyInternalKey {
+		l.errs = append(l.errs, "LEGACY_WORKER_INTERNAL_KEY=true requires ALLOW_LEGACY_INTERNAL_KEY=true (workers would otherwise be rejected with 401)")
+	}
 	if err := l.err(); err != nil {
 		return nil, err
 	}

@@ -190,3 +190,19 @@ func TestLoadGatewayConfigTerminalRetentionZeroDisables(t *testing.T) {
 		t.Fatalf("TerminalRetention = %v, want 0", cfg.TerminalRetention)
 	}
 }
+
+func TestLoadGatewayConfigLegacyKeyFlags(t *testing.T) {
+	setGatewayBase(t)
+	cfg, err := LoadGatewayConfig()
+	if err != nil || cfg.AllowLegacyInternalKey {
+		t.Fatalf("default must reject legacy key: cfg=%+v err=%v", cfg, err)
+	}
+	t.Setenv("LEGACY_WORKER_INTERNAL_KEY", "true")
+	if _, err := LoadGatewayConfig(); err == nil {
+		t.Fatal("LEGACY_WORKER_INTERNAL_KEY=true without ALLOW_LEGACY_INTERNAL_KEY must fail")
+	}
+	t.Setenv("ALLOW_LEGACY_INTERNAL_KEY", "true")
+	if _, err := LoadGatewayConfig(); err != nil {
+		t.Fatalf("both flags true should load: %v", err)
+	}
+}

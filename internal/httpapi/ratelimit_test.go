@@ -11,6 +11,13 @@ import (
 
 func TestRateLimitBucketsAreIndependentPerRoute(t *testing.T) {
 	gin.SetMode(gin.TestMode)
+	// Use a fresh registry so repeated runs (-count=N) don't reuse spent buckets.
+	orig := sharedLimiters
+	sharedLimiters = &limiterRegistry{limiters: make(map[string]*rateLimiter)}
+	t.Cleanup(func() {
+		sharedLimiters.Stop()
+		sharedLimiters = orig
+	})
 	r := gin.New()
 	ok := func(c *gin.Context) { c.Status(http.StatusOK) }
 	r.POST("/m", RateLimit("test-create", 2, time.Minute), ok)
