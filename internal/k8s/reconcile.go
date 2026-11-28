@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/url"
+	"sync"
 	"time"
 
 	"go.uber.org/zap"
@@ -44,6 +45,21 @@ type Reconciler struct {
 	webhookSender            *webhook.Sender
 	reconciliationWebhookURL string
 	timeout                  time.Duration
+
+	// promoting holds monitor IDs whose Pod is being created by the
+	// schedule promoter right now (phase already initializing, Pod not yet
+	// created). The missing-Pod pass skips them.
+	promoting sync.Map
+}
+
+// MarkPromoting records that a Pod is about to be created for monitorID and
+// returns a func that clears the mark. Call it BEFORE moving the monitor out
+// of "scheduled" and call the returned func after Pod creation finishes, so
+// the missing-Pod pass never observes "initializing without a Pod" for a
+// promotion in flight (within this process).
+func (r *Reconciler) MarkPromoting(monitorID string) (done func()) {
+	r.promoting.Store(monitorID, struct{}{})
+	return func() { r.promoting.Delete(monitorID) }
 }
 
 // NewReconciler creates a new reconciler.
@@ -146,6 +162,13 @@ func (r *Reconciler) ReconcileStartup(ctx context.Context) (*ReconcileResult, er
 	// Find missing pods: monitors in the store but no pod
 	for monitorID, monitor := range storeMonitors {
 		if !podMonitors[monitorID] {
+			// Checked before the live Pod lookup below: a promotion marks
+			// the monitor before changing its phase and unmarks only after
+			// the Pod exists, so if the mark is gone the live lookup sees it.
+			if _, inFlight := r.promoting.Load(monitorID); inFlight {
+				continue
+			}
+
 			// The Pod list is a snapshot taken before this loop. A Pod may
 			// have been created since (e.g. the schedule promoter or the
 			// create API sets the phase first, then creates the Pod), so

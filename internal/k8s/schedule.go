@@ -23,6 +23,9 @@ type scheduleStore interface {
 // so the immediate (API) and deferred (promotion) paths share one
 // implementation.
 type podCreator interface {
+	// MarkPromoting flags monitorID as mid-promotion so reconciliation does
+	// not treat "initializing without a Pod" as a missing Pod.
+	MarkPromoting(monitorID string) (done func())
 	CreateMonitorPod(ctx context.Context, monitor *model.Monitor, internalAPIKey, webhookSigningKey, secretsName, internalKey, signingKey string) error
 }
 
@@ -122,6 +125,9 @@ func (p *SchedulePromoter) dueMonitors(ctx context.Context) []*model.Monitor {
 
 // promote moves one due reservation to initializing and creates its Pod.
 func (p *SchedulePromoter) promote(ctx context.Context, m *model.Monitor) {
+	// Mark before the phase changes and clear only once Pod creation is over.
+	defer p.reconciler.MarkPromoting(m.ID)()
+
 	live, won, err := p.store.TransitionStatus(ctx, m.ID, model.StatusScheduled, model.StatusInitializing)
 	if err != nil {
 		log.Error("schedule promoter: failed to promote reservation",

@@ -61,6 +61,8 @@ func (s *fakeScheduleStore) TransitionStatus(ctx context.Context, id string, cur
 	return s.mons[id], true, nil
 }
 
+func (f *fakePodCreator) MarkPromoting(string) func() { return func() {} }
+
 type fakePodCreator struct {
 	created []string
 	err     error
@@ -207,4 +209,49 @@ func (r *racyStore) TransitionStatus(ctx context.Context, id string, cur, next m
 	r.fakeScheduleStore.phases[id] = model.StatusInitializing
 	r.fakeScheduleStore.mu.Unlock()
 	return r.fakeScheduleStore.TransitionStatus(ctx, id, cur, next)
+}
+
+// markingStore asserts the monitor is marked as promoting while the phase
+// changes, and the mark is cleared after the tick.
+type markingStore struct {
+	*fakeScheduleStore
+	r *Reconciler
+	t *testing.T
+}
+
+func (m *markingStore) TransitionStatus(ctx context.Context, id string, cur, next model.MonitorStatus) (*model.Monitor, bool, error) {
+	if _, ok := m.r.promoting.Load(id); !ok {
+		m.t.Errorf("monitor %s not marked as promoting during phase transition", id)
+	}
+	return m.fakeScheduleStore.TransitionStatus(ctx, id, cur, next)
+}
+
+func TestTickMarksPromotingAroundTransition(t *testing.T) {
+	now := time.Now()
+	near := now.Add(time.Minute)
+	r := &Reconciler{}
+	st := &markingStore{fakeScheduleStore: newFakeScheduleStore(reservation("m1", &near)), r: r, t: t}
+	pc := &reconcilerPodCreator{Reconciler: r}
+	newTestPromoter(st, pc, now).tick(context.Background())
+
+	if _, ok := r.promoting.Load("m1"); ok {
+		t.Fatal("promoting mark not cleared after tick")
+	}
+	if len(pc.created) != 1 {
+		t.Fatalf("pods created = %v, want 1", pc.created)
+	}
+}
+
+// reconcilerPodCreator uses the real Reconciler.MarkPromoting but fakes Pod creation.
+type reconcilerPodCreator struct {
+	*Reconciler
+	created []string
+}
+
+func (p *reconcilerPodCreator) CreateMonitorPod(_ context.Context, m *model.Monitor, _, _, _, _, _ string) error {
+	if _, ok := p.promoting.Load(m.ID); !ok {
+		panic("mark cleared before Pod creation finished")
+	}
+	p.created = append(p.created, m.ID)
+	return nil
 }
