@@ -302,3 +302,28 @@ func TestScheduledReservation(t *testing.T) {
 		t.Errorf("duplicate err = %v, want ErrDuplicateMonitor", err)
 	}
 }
+
+func TestUpdateMonitorRejectsInvertedSchedule(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+
+	start := time.Now().Add(time.Hour).UTC().Truncate(time.Second)
+	end := start.Add(time.Hour)
+	cfg := model.DefaultMonitorConfig()
+	cfg.ScheduledStartTime, cfg.ScheduledEndTime = &start, &end
+	if _, err := s.Create(ctx, CreateMonitorParams{
+		ID: "mon-inv", StreamURL: "https://www.youtube.com/watch?v=inv",
+		CallbackURL: "https://example.com/cb", Config: cfg, InitialPhase: model.StatusScheduled,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Update carries only a later start; the stored end must still be checked.
+	later := end.Add(time.Hour)
+	upd := model.DefaultMonitorConfig()
+	upd.ScheduledStartTime = &later
+	_, err := s.UpdateMonitor(ctx, "mon-inv", UpdateMonitorParams{Config: &upd})
+	if !errors.Is(err, ErrInvalidSchedule) {
+		t.Fatalf("err = %v, want ErrInvalidSchedule", err)
+	}
+}

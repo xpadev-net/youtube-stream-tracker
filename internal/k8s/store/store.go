@@ -41,6 +41,9 @@ var (
 	ErrMonitorNotFound  = errors.New("monitor not found")
 	ErrDuplicateMonitor = errors.New("duplicate monitor for stream URL")
 	ErrMonitorNotActive = errors.New("monitor is not in an active state")
+	// ErrInvalidSchedule means the live spec would end up with
+	// scheduledEndTime not after scheduledStartTime.
+	ErrInvalidSchedule = errors.New("scheduled_end_time must be after scheduled_start_time")
 )
 
 // LabelStreamURLHash is the label key holding StreamURLHash(spec.streamURL),
@@ -668,6 +671,18 @@ func (s *Store) UpdateMonitor(ctx context.Context, id string, p UpdateMonitorPar
 			}
 		}
 
+		// Validate against the live spec (not the possibly stale cache the
+		// handler merged from): the CRD schema does not enforce ordering.
+		startStr, _, _ := unstructured.NestedString(live.Object, "spec", "scheduledStartTime")
+		endStr, _, _ := unstructured.NestedString(live.Object, "spec", "scheduledEndTime")
+		if startStr != "" && endStr != "" {
+			st, e1 := time.Parse(time.RFC3339, startStr)
+			et, e2 := time.Parse(time.RFC3339, endStr)
+			if e1 == nil && e2 == nil && !et.After(st) {
+				return ErrInvalidSchedule
+			}
+		}
+
 		updated, err := s.dyn.Resource(v1alpha1.GVR).Namespace(s.namespace).Update(ctx, live, metav1.UpdateOptions{})
 		if err != nil {
 			return err
@@ -683,6 +698,9 @@ func (s *Store) UpdateMonitor(ctx context.Context, id string, p UpdateMonitorPar
 	if err != nil {
 		if errors.Is(err, ErrMonitorNotActive) {
 			return nil, ErrMonitorNotActive
+		}
+		if errors.Is(err, ErrInvalidSchedule) {
+			return nil, ErrInvalidSchedule
 		}
 		if errors.Is(err, ErrMonitorNotFound) || k8serrors.IsNotFound(err) {
 			return nil, ErrMonitorNotFound
