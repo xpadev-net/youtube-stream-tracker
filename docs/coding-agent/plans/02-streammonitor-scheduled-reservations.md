@@ -158,3 +158,7 @@ Every step in "Concrete Steps" can be re-run safely, for the same reasons given 
 
 No new Go module dependencies are introduced by this plan (the fake dynamic client used in tests, `k8s.io/client-go/dynamic/fake`, is already part of the `k8s.io/client-go` module already required as of plan 1).
 </content>
+
+---
+
+Revision note (2026-11-28): Per user decision, `scheduled_end_time` is now only a deadline for a stream that never goes live; a `monitoring` (live) monitor is never stopped by it and runs until the stream ends or the caller stops it. Consequences reflected across the plan: (1) Decision Log entry added; (2) Step 5 now excludes `monitoring`, and takes expired reservations from `store.ListScheduled` rather than changing `GetActiveMonitors` (which would make the missing-Pod pass create Pods for reservations); (3) Step 5 now performs the conditional `UpdateStatusWithCondition(... → stopped)` first and deletes the Pod/sends the webhook only if it succeeds, because the cached phase may be stale (e.g. cached `waiting`, actually `monitoring`); (4) Concrete Steps gain an overrun check (step 7) that waits past `scheduled_end_time + ReconcileTimeout`; (5) Idempotence and Recovery no longer lists `monitoring → stopped`.
