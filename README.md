@@ -50,7 +50,8 @@ API（外部）
 
 内部 API（Worker → Gateway）
 - Base: `/internal/v1` （`INTERNAL_API_KEY` 必須）
-- PUT `/internal/v1/monitors/:monitor_id/status` - Worker がステータス/統計を更新するために使用します。
+- PUT `/internal/v1/monitors/:monitor_id/status` - Worker がステータス/統計を更新するために使用します。更新は現在のフェーズに対する条件付き書き込みで、`completed` / `stopped` / `error` は最終状態として上書きされず、フェーズは後退しません（`initializing` → `waiting` → `monitoring`）。拒否された場合は `409`（`code: PHASE_REJECTED`）を返し、Worker はこれを受けて停止します。
+  - CRD の `status.phaseTransitionTime`（フェーズ遷移時刻）が追加されました。既存クラスタでは `helm upgrade` は CRD を更新しないため、`kubectl apply -f helm/stream-monitor/crds/streammonitor-crd.yaml` を実行してください。未更新でも動作は従来どおりで（フィールドは API サーバに破棄され、遷移時刻に基づく保護だけが無効になります）、既存の CR はそのまま使えます。
 
 Webhook 仕様
 - 署名: `X-Signature-256: sha256=<hex>` と `X-Timestamp` ヘッダを付与します。検証用ロジックは `internal/webhook/VerifySignature` を参照してください（タイムウィンドウは 5 分）。

@@ -107,7 +107,10 @@ type Monitor struct {
 	Metadata    json.RawMessage `json:"metadata,omitempty"`
 	Status      MonitorStatus   `json:"status"`
 	PodName     *string         `json:"pod_name,omitempty"`
-	CreatedAt   time.Time       `json:"created_at"`
+	// PhaseChangedAt is when Status last changed (status.phaseTransitionTime).
+	// Nil for monitors written before the field existed.
+	PhaseChangedAt *time.Time `json:"-"`
+	CreatedAt      time.Time  `json:"created_at"`
 	// UpdatedAt currently always equals CreatedAt: internal/k8s/store's
 	// conversion from a StreamMonitor object populates both from
 	// metadata.creationTimestamp, because the StreamMonitor CRD schema (see

@@ -22,6 +22,7 @@ const (
 	ErrCodeInvalidConfig     ErrorCode = "INVALID_CONFIG"
 	ErrCodeRateLimitExceeded  ErrorCode = "RATE_LIMIT_EXCEEDED"
 	ErrCodeMonitorNotActive  ErrorCode = "MONITOR_NOT_ACTIVE"
+	ErrCodePhaseRejected     ErrorCode = "PHASE_REJECTED"
 
 	// Server errors
 	ErrCodeInternal   ErrorCode = "INTERNAL_ERROR"

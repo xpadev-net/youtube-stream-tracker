@@ -68,6 +68,11 @@ func toMonitor(sm *v1alpha1.StreamMonitor) *model.Monitor {
 		m.Metadata = json.RawMessage(sm.Spec.Metadata.Raw)
 	}
 
+	if sm.Status.PhaseTransitionTime != nil {
+		t := sm.Status.PhaseTransitionTime.Time
+		m.PhaseChangedAt = &t
+	}
+
 	if sm.Status.PodName != "" {
 		podName := sm.Status.PodName
 		m.PodName = &podName

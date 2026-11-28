@@ -61,10 +61,22 @@ type Reconciler struct {
 	// synchronous create API), which write the phase first and create the Pod
 	// right after.
 	missingPodGrace time.Duration
+
+	// missingPodMinAge is the minimum time in the current phase before a
+	// missing Pod is reported (see defaultMissingPodMinAge).
+	missingPodMinAge time.Duration
 }
 
 // defaultMissingPodGrace is the default value of Reconciler.missingPodGrace.
 const defaultMissingPodGrace = 3 * time.Second
+
+// missingPodMinAge is how long a monitor must have been in its current phase
+// (status.phaseTransitionTime) before a missing Pod counts as an error. The
+// phase is written before the Pod is created, and Pod creation can be slower
+// than missingPodGrace or run on another gateway replica; this age check,
+// unlike the in-process promoting set, holds across replicas. It matches
+// promoteAttemptTimeout, the longest a promotion may spend creating a Pod.
+const defaultMissingPodMinAge = promoteAttemptTimeout
 
 // MarkPromoting records that a Pod is about to be created for monitorID and
 // returns a func that clears the mark. Call it BEFORE moving the monitor out
@@ -95,6 +107,7 @@ func NewReconciler(k8sClient *Client, repo *store.Store, webhookSender *webhook.
 		reconciliationWebhookURL: reconciliationWebhookURL,
 		timeout:                  timeout,
 		missingPodGrace:          grace,
+		missingPodMinAge:         defaultMissingPodMinAge,
 	}
 }
 
@@ -212,6 +225,12 @@ func (r *Reconciler) ReconcileStartup(ctx context.Context) (*ReconcileResult, er
 	var candidates []missingCandidate
 	for monitorID, monitor := range storeMonitors {
 		if podMonitors[monitorID] {
+			continue
+		}
+		// Too fresh to judge: its Pod may still be on its way. Monitors
+		// without a timestamp (written by an older gateway) are judged as
+		// before.
+		if monitor.PhaseChangedAt != nil && time.Since(*monitor.PhaseChangedAt) < r.missingPodMinAge {
 			continue
 		}
 		// Checked before the live Pod lookup below: a promotion marks

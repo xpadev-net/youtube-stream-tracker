@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"time"
@@ -11,6 +12,11 @@ import (
 	"github.com/xpadev-net/youtube-stream-tracker/internal/model"
 	"github.com/xpadev-net/youtube-stream-tracker/internal/validation"
 )
+
+// ErrPhaseRejected is returned by ReportStatus when the gateway answers 409:
+// the monitor is already in a terminal (e.g. stopped) or later phase, so the
+// report was not applied and retrying it cannot succeed.
+var ErrPhaseRejected = errors.New("gateway rejected status report")
 
 // CallbackClient handles communication with the Gateway's internal API.
 type CallbackClient struct {
@@ -111,6 +117,9 @@ func (c *CallbackClient) ReportStatus(ctx context.Context, monitorID string, sta
 	}
 	defer resp.Body.Close()
 
+	if resp.StatusCode == http.StatusConflict {
+		return ErrPhaseRejected
+	}
 	if resp.StatusCode >= 400 {
 		return fmt.Errorf("gateway returned status %d", resp.StatusCode)
 	}
