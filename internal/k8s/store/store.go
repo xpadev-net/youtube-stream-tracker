@@ -340,7 +340,7 @@ func (s *Store) activeIdentitiesLocked() map[string]string {
 	return out
 }
 
-// waitForCache blocks (bounded) until the cache holds id with a non-empty
+// waitForCache (called with createMu held) blocks (bounded) until the cache holds id with a non-empty
 // phase. Timing out is not an error: the object exists, we merely could not
 // confirm the cache caught up.
 func (s *Store) waitForCache(ctx context.Context, id string) {
@@ -352,6 +352,7 @@ func (s *Store) waitForCache(ctx context.Context, id string) {
 		if obj, ok, _ := s.informer.GetIndexer().GetByKey(s.namespace + "/" + id); ok {
 			if u, isU := obj.(*unstructured.Unstructured); isU {
 				if ph, _, _ := unstructured.NestedString(u.Object, "status", "phase"); ph != "" {
+					delete(s.pending, id) // caller holds createMu
 					return
 				}
 			}
