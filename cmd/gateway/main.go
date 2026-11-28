@@ -53,6 +53,9 @@ func main() {
 		Namespace:      cfg.Namespace,
 		WorkerImage:    cfg.WorkerImage,
 		WorkerImageTag: cfg.WorkerImageTag,
+
+		WorkerHTTPProxy:  cfg.WorkerHTTPProxy,
+		WorkerHTTPSProxy: cfg.WorkerHTTPSProxy,
 	})
 	if err != nil {
 		log.Fatal("failed to create k8s client", zap.Error(err))

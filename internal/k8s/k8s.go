@@ -42,6 +42,9 @@ type Client struct {
 	namespace   string
 	workerImage string
 	workerTag   string
+
+	workerHTTPProxy  string
+	workerHTTPSProxy string
 }
 
 // Config holds configuration for creating a K8s client.
@@ -51,6 +54,10 @@ type Config struct {
 	Namespace      string
 	WorkerImage    string
 	WorkerImageTag string
+	// WorkerHTTPProxy / WorkerHTTPSProxy are set as HTTP_PROXY / HTTPS_PROXY
+	// on every worker Pod. They never affect this process's own traffic.
+	WorkerHTTPProxy  string
+	WorkerHTTPSProxy string
 }
 
 // BuildRESTConfig builds the *rest.Config used to talk to the Kubernetes
@@ -104,6 +111,9 @@ func NewClient(cfg Config) (*Client, error) {
 		namespace:   namespace,
 		workerImage: cfg.WorkerImage,
 		workerTag:   cfg.WorkerImageTag,
+
+		workerHTTPProxy:  cfg.WorkerHTTPProxy,
+		workerHTTPSProxy: cfg.WorkerHTTPSProxy,
 	}, nil
 }
 
@@ -192,12 +202,20 @@ func (c *Client) CreateWorkerPod(ctx context.Context, params CreatePodParams) (*
 		)
 	}
 
-	// Add proxy settings if configured
-	if params.HTTPProxy != "" {
-		envVars = append(envVars, corev1.EnvVar{Name: "HTTP_PROXY", Value: params.HTTPProxy})
+	// Add proxy settings if configured. Per-call params win over the
+	// client-wide worker defaults (WORKER_HTTP_PROXY / WORKER_HTTPS_PROXY).
+	httpProxy, httpsProxy := params.HTTPProxy, params.HTTPSProxy
+	if httpProxy == "" {
+		httpProxy = c.workerHTTPProxy
 	}
-	if params.HTTPSProxy != "" {
-		envVars = append(envVars, corev1.EnvVar{Name: "HTTPS_PROXY", Value: params.HTTPSProxy})
+	if httpsProxy == "" {
+		httpsProxy = c.workerHTTPSProxy
+	}
+	if httpProxy != "" {
+		envVars = append(envVars, corev1.EnvVar{Name: "HTTP_PROXY", Value: httpProxy})
+	}
+	if httpsProxy != "" {
+		envVars = append(envVars, corev1.EnvVar{Name: "HTTPS_PROXY", Value: httpsProxy})
 	}
 
 	// Add metadata if present
