@@ -1,3 +1,6 @@
+{{- if and (gt (int .Values.gateway.replicaCount) 1) (not .Values.gateway.acknowledgeMultiReplicaRaces) }}
+{{- fail "gateway.replicaCount > 1 is not supported: the monitor limit and duplicate-stream checks at creation time use an in-process lock, so concurrent replicas can exceed them. Run a single replica, or set gateway.acknowledgeMultiReplicaRaces=true to accept the races." }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:

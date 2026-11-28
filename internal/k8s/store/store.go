@@ -1002,7 +1002,7 @@ var terminalPhases = []model.MonitorStatus{model.StatusCompleted, model.StatusSt
 // ListTerminalOlderThan returns monitors in a terminal phase whose
 // status.phaseTransitionTime is before cutoff, from the informer cache.
 // Monitors without a phaseTransitionTime (written by an older gateway) are
-// never returned: their age is unknown, so they are not garbage-collected.
+// never returned until StampMissingTerminalTransitionTimes gives them one.
 func (s *Store) ListTerminalOlderThan(ctx context.Context, cutoff time.Time) ([]*model.Monitor, error) {
 	var monitors []*model.Monitor
 	for _, phase := range terminalPhases {
@@ -1030,6 +1030,76 @@ func (s *Store) ListTerminalOlderThan(ctx context.Context, cutoff time.Time) ([]
 		return monitors[i].PhaseChangedAt.Before(*monitors[j].PhaseChangedAt)
 	})
 	return monitors, nil
+}
+
+// StampMissingTerminalTransitionTimes sets status.phaseTransitionTime to now
+// on terminal monitors that lack it (written by an older gateway), so the
+// retention period starts counting from first sighting instead of the
+// monitor never being collected. The live object is re-read and the update
+// carries its resourceVersion, so a concurrent change is never overwritten.
+// It returns the number of monitors stamped.
+func (s *Store) StampMissingTerminalTransitionTimes(ctx context.Context, now time.Time) (int, error) {
+	var ids []string
+	for _, phase := range terminalPhases {
+		objs, err := s.informer.GetIndexer().ByIndex(indexPhase, string(phase))
+		if err != nil {
+			return 0, fmt.Errorf("list by phase %s: %w", phase, err)
+		}
+		for _, obj := range objs {
+			u, ok := obj.(*unstructured.Unstructured)
+			if !ok {
+				continue
+			}
+			if _, found, _ := unstructured.NestedString(u.Object, "status", "phaseTransitionTime"); !found {
+				ids = append(ids, u.GetName())
+			}
+		}
+	}
+	stamped := 0
+	for _, id := range ids {
+		if ctx.Err() != nil {
+			break
+		}
+		n, err := s.stampOne(ctx, id, now)
+		if err != nil {
+			return stamped, err
+		}
+		stamped += n
+	}
+	return stamped, nil
+}
+
+// stampTimeout bounds the Kubernetes calls made to stamp one monitor.
+const stampTimeout = 30 * time.Second
+
+func (s *Store) stampOne(parent context.Context, id string, now time.Time) (int, error) {
+	ctx, cancel := context.WithTimeout(parent, stampTimeout)
+	defer cancel()
+	live, err := s.getLive(ctx, id)
+	if err != nil {
+		if errors.Is(err, ErrMonitorNotFound) {
+			return 0, nil
+		}
+		return 0, err
+	}
+	phase, _, _ := unstructured.NestedString(live.Object, "status", "phase")
+	if !isTerminalPhase(model.MonitorStatus(phase)) {
+		return 0, nil
+	}
+	if _, found, _ := unstructured.NestedString(live.Object, "status", "phaseTransitionTime"); found {
+		return 0, nil
+	}
+	ts := now.UTC().Format(time.RFC3339)
+	if err := unstructured.SetNestedField(live.Object, ts, "status", "phaseTransitionTime"); err != nil {
+		return 0, fmt.Errorf("set phaseTransitionTime: %w", err)
+	}
+	if _, err := s.dyn.Resource(v1alpha1.GVR).Namespace(s.namespace).UpdateStatus(ctx, live, metav1.UpdateOptions{}); err != nil {
+		if k8serrors.IsConflict(err) || k8serrors.IsNotFound(err) {
+			return 0, nil
+		}
+		return 0, fmt.Errorf("update status: %w", err)
+	}
+	return 1, nil
 }
 
 // DeleteTerminalIfOlderThan deletes a monitor only if, on a fresh live read,
