@@ -454,6 +454,76 @@ func (s *Store) TransitionStatus(ctx context.Context, id string, current, next m
 	return toMonitor(sm), true, nil
 }
 
+// IsActiveLive reports, from a fresh live read (not the informer cache),
+// whether a StreamMonitor with the given id exists and is in an active
+// phase. Callers use it to re-check a stale snapshot before a destructive
+// action such as deleting a Pod that appears to have no owning monitor.
+func (s *Store) IsActiveLive(ctx context.Context, id string) (bool, error) {
+	live, err := s.getLive(ctx, id)
+	if err != nil {
+		if errors.Is(err, ErrMonitorNotFound) {
+			return false, nil
+		}
+		return false, err
+	}
+	phase, _, err := unstructured.NestedString(live.Object, "status", "phase")
+	if err != nil {
+		return false, fmt.Errorf("read current phase: %w", err)
+	}
+	return model.MonitorStatus(phase).IsActive(), nil
+}
+
+// StopExpiredReservation moves a monitor from current to stopped only if,
+// on the live object, both the phase still equals current AND
+// spec.scheduledEndTime + tolerance is before now. The deadline is re-checked
+// on the same live object (and resourceVersion) used for the write, so a
+// concurrent PATCH that extended the deadline is never overridden by a
+// reconcile pass working from a stale cached deadline. Returns (false, nil)
+// when the conditions don't hold or the write lost a conflict race.
+func (s *Store) StopExpiredReservation(ctx context.Context, id string, current model.MonitorStatus, now time.Time, tolerance time.Duration) (bool, error) {
+	live, err := s.getLive(ctx, id)
+	if err != nil {
+		if errors.Is(err, ErrMonitorNotFound) {
+			return false, nil
+		}
+		return false, err
+	}
+
+	phase, found, err := unstructured.NestedString(live.Object, "status", "phase")
+	if err != nil {
+		return false, fmt.Errorf("read current phase: %w", err)
+	}
+	if !found || model.MonitorStatus(phase) != current {
+		return false, nil
+	}
+
+	endStr, found, err := unstructured.NestedString(live.Object, "spec", "scheduledEndTime")
+	if err != nil {
+		return false, fmt.Errorf("read scheduledEndTime: %w", err)
+	}
+	if !found {
+		return false, nil
+	}
+	end, err := time.Parse(time.RFC3339, endStr)
+	if err != nil {
+		return false, fmt.Errorf("parse scheduledEndTime: %w", err)
+	}
+	if !now.After(end.Add(tolerance)) {
+		return false, nil
+	}
+
+	if err := unstructured.SetNestedField(live.Object, string(model.StatusStopped), "status", "phase"); err != nil {
+		return false, fmt.Errorf("set phase: %w", err)
+	}
+	if _, err := s.dyn.Resource(v1alpha1.GVR).Namespace(s.namespace).UpdateStatus(ctx, live, metav1.UpdateOptions{}); err != nil {
+		if k8serrors.IsConflict(err) || k8serrors.IsNotFound(err) {
+			return false, nil
+		}
+		return false, fmt.Errorf("update status: %w", err)
+	}
+	return true, nil
+}
+
 // UpdatePodName sets status.podName for the given monitor, retrying on a
 // conflicting concurrent write (see UpdateStatus's comment).
 func (s *Store) UpdatePodName(ctx context.Context, id string, podName string) error {

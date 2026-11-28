@@ -33,10 +33,13 @@ type ReconcileResult struct {
 	MissingPods  int
 	ZombiePods   int
 	OrphanedPods int
-	Errors       []string
-	StartTime    time.Time
-	EndTime      time.Time
-	TimedOut     bool
+	// AbandonedReservations counts reservations stopped because their
+	// scheduled end time passed without the stream ever going live.
+	AbandonedReservations int
+	Errors                []string
+	StartTime             time.Time
+	EndTime               time.Time
+	TimedOut              bool
 }
 
 // Reconciler handles reconciliation between the StreamMonitor store and K8s state.
@@ -94,11 +97,12 @@ func (r *Reconciler) RunPeriodic(ctx context.Context, interval time.Duration) {
 				log.Error("periodic reconciliation failed", zap.Error(err))
 				continue
 			}
-			if result.MissingPods > 0 || result.ZombiePods > 0 || result.OrphanedPods > 0 || len(result.Errors) > 0 {
+			if result.MissingPods > 0 || result.ZombiePods > 0 || result.OrphanedPods > 0 || result.AbandonedReservations > 0 || len(result.Errors) > 0 {
 				log.Info("periodic reconciliation found issues",
 					zap.Int("missing_pods", result.MissingPods),
 					zap.Int("zombie_pods", result.ZombiePods),
 					zap.Int("orphaned_pods", result.OrphanedPods),
+					zap.Int("abandoned_reservations", result.AbandonedReservations),
 					zap.Int("errors", len(result.Errors)),
 				)
 			}
@@ -137,6 +141,16 @@ func (r *Reconciler) ReconcileStartup(ctx context.Context) (*ReconcileResult, er
 		return result, nil // Don't block startup
 	}
 
+	// Reservations (phase "scheduled") are intentionally not part of
+	// GetActiveMonitors: they have no Pod yet, so the missing-pod pass below
+	// must not look at them.
+	scheduledMonitors, err := r.repo.ListScheduled(reconcileCtx)
+	if err != nil {
+		result.Errors = append(result.Errors, fmt.Sprintf("list scheduled monitors: %v", err))
+		log.Error("failed to list scheduled monitors", zap.Error(err))
+		scheduledMonitors = nil // keep reconciling the rest
+	}
+
 	// Build maps for quick lookup
 	storeMonitors := make(map[string]*model.Monitor)
 	for _, m := range activeMonitors {
@@ -158,6 +172,15 @@ func (r *Reconciler) ReconcileStartup(ctx context.Context) (*ReconcileResult, er
 		log.Warn("reconciliation timed out")
 		return result, nil
 	default:
+	}
+
+	// Stop reservations whose scheduled end time has passed without the
+	// stream ever going live. Monitors handled here are removed from the
+	// maps used by the passes below so they are not also flagged as missing,
+	// zombie or orphaned.
+	abandoned := r.stopAbandonedReservations(reconcileCtx, append(scheduledMonitors, activeMonitors...), r.repo, r.k8sClient, time.Now(), result)
+	for id := range abandoned {
+		delete(storeMonitors, id)
 	}
 
 	// Find missing pods: monitors in the store but no pod
@@ -211,12 +234,24 @@ func (r *Reconciler) ReconcileStartup(ctx context.Context) (*ReconcileResult, er
 	// Find zombie pods: pods for monitors that are stopped/deleted/error
 	for _, p := range pods {
 		monitorID := GetPodMonitorID(&p)
-		if monitorID == "" {
+		if monitorID == "" || abandoned[monitorID] {
 			continue
 		}
 
 		monitor, exists := storeMonitors[monitorID]
 		if !exists {
+			// The snapshot may be stale (e.g. the schedule promoter created
+			// this Pod after the snapshot was taken), so confirm against the
+			// live StreamMonitor before treating the Pod as orphaned.
+			active, err := r.repo.IsActiveLive(reconcileCtx, monitorID)
+			if err != nil {
+				result.Errors = append(result.Errors, fmt.Sprintf("live check for pod %s: %v", monitorID, err))
+				continue
+			}
+			if active {
+				continue
+			}
+
 			// Orphaned pod: no corresponding monitor in the store
 			result.OrphanedPods++
 			log.Warn("orphaned pod found",
@@ -260,30 +295,33 @@ func (r *Reconciler) ReconcileStartup(ctx context.Context) (*ReconcileResult, er
 	return result, nil
 }
 
-// sendErrorWebhook sends a monitor.error webhook to both the operator URL
-// and the monitor's registered callback URL. Delivery outcome is only
-// logged locally (via zap) — there is no audit-log store anymore.
+// sendErrorWebhook sends a monitor.error webhook for a monitor whose Pod
+// went missing, to both the operator URL and the monitor's registered
+// callback URL. Delivery outcome is only logged locally (via zap) — there is
+// no audit-log store anymore.
 func (r *Reconciler) sendErrorWebhook(monitor *model.Monitor, reason, message string) {
-	data := map[string]interface{}{
-		"reason":                reason,
-		"reconciliation_action": "mark_as_error_missing_pod",
-		"previous_status":       string(monitor.Status),
-		"observed_state": map[string]interface{}{
-			"pod_exists": false,
-			"db_status":  string(monitor.Status),
-		},
-		"error_details": message,
-	}
-
-	payload := &webhook.Payload{
+	r.sendReconcileWebhook(monitor, &webhook.Payload{
 		EventType: webhook.EventMonitorError,
 		MonitorID: monitor.ID,
 		StreamURL: monitor.StreamURL,
 		Timestamp: time.Now(),
-		Data:      data,
-		Metadata:  monitor.Metadata,
-	}
+		Data: map[string]interface{}{
+			"reason":                reason,
+			"reconciliation_action": "mark_as_error_missing_pod",
+			"previous_status":       string(monitor.Status),
+			"observed_state": map[string]interface{}{
+				"pod_exists": false,
+				"db_status":  string(monitor.Status),
+			},
+			"error_details": message,
+		},
+		Metadata: monitor.Metadata,
+	})
+}
 
+// sendReconcileWebhook delivers a reconciliation-originated payload to the
+// operator webhook URL and the monitor's callback URL, fire-and-forget.
+func (r *Reconciler) sendReconcileWebhook(monitor *model.Monitor, payload *webhook.Payload) {
 	// Send to operator webhook (fire-and-forget)
 	if r.webhookSender != nil && r.reconciliationWebhookURL != "" {
 		go func() {
@@ -292,7 +330,7 @@ func (r *Reconciler) sendErrorWebhook(monitor *model.Monitor, reason, message st
 
 			result := r.webhookSender.Send(sendCtx, r.reconciliationWebhookURL, payload)
 			if !result.Success {
-				log.Warn("failed to send error webhook during reconciliation",
+				log.Warn("failed to send reconciliation webhook to operator URL",
 					zap.String("monitor_id", monitor.ID),
 					zap.String("error", result.Error),
 				)
@@ -311,17 +349,102 @@ func (r *Reconciler) sendErrorWebhook(monitor *model.Monitor, reason, message st
 
 		result := r.webhookSender.Send(sendCtx, monitor.CallbackURL, payload)
 		if result.Success {
-			log.Info("reconciliation error webhook delivered",
+			log.Info("reconciliation webhook delivered",
 				zap.String("monitor_id", monitor.ID),
 			)
 		} else {
-			log.Warn("failed to send reconciliation error webhook to callback URL",
+			log.Warn("failed to send reconciliation webhook to callback URL",
 				zap.String("monitor_id", monitor.ID),
 				zap.String("callback_url", redactURL(monitor.CallbackURL)),
 				zap.String("error", result.Error),
 			)
 		}
 	}()
+}
+
+// statusTransitioner is the part of store.Store used by the
+// abandoned-reservation pass (an interface so tests can fake it).
+type statusTransitioner interface {
+	StopExpiredReservation(ctx context.Context, id string, current model.MonitorStatus, now time.Time, tolerance time.Duration) (bool, error)
+}
+
+// podDeleter is the part of Client used by the abandoned-reservation pass.
+type podDeleter interface {
+	DeleteWorkerPod(ctx context.Context, monitorID string) error
+}
+
+// stopAbandonedReservations marks reservations that never went live as
+// stopped once scheduled_end_time + r.timeout has passed. NOTE: r.timeout
+// (ReconcileTimeout) is deliberately reused as the tolerance here rather than
+// adding a second config value; its name does not suggest this purpose.
+//
+// Only scheduled, initializing and waiting monitors are considered. A
+// monitoring monitor is a live stream, which is allowed to overrun its
+// scheduled slot and is never stopped here.
+//
+// The cached phase may be stale (e.g. cached "waiting" while the worker has
+// already reported "monitoring"), so the Pod is deleted and the webhook sent
+// only after the conditional transition current→stopped succeeds against the
+// live object, which also re-checks the live scheduled end time (a PATCH may
+// have extended it since the cache snapshot). It returns the IDs of the monitors it stopped.
+func (r *Reconciler) stopAbandonedReservations(ctx context.Context, monitors []*model.Monitor, transitioner statusTransitioner, pods podDeleter, now time.Time, result *ReconcileResult) map[string]bool {
+	stopped := make(map[string]bool)
+	for _, m := range monitors {
+		switch m.Status {
+		case model.StatusScheduled, model.StatusInitializing, model.StatusWaiting:
+		default:
+			continue
+		}
+		end := m.Config.ScheduledEndTime
+		if end == nil || !now.After(end.Add(r.timeout)) {
+			continue
+		}
+		// A promotion in flight (Pod being created by the schedule promoter)
+		// must finish first; stopping now could be followed by a new worker.
+		// Races with a promotion that starts after this check are resolved
+		// by the conditional phase transition below: whichever write lands
+		// first wins and the other sees a phase mismatch.
+		if _, inFlight := r.promoting.Load(m.ID); inFlight {
+			continue
+		}
+
+		updated, err := transitioner.StopExpiredReservation(ctx, m.ID, m.Status, now, r.timeout)
+		if err != nil {
+			result.Errors = append(result.Errors, fmt.Sprintf("stop abandoned reservation %s: %v", m.ID, err))
+			continue
+		}
+		if !updated {
+			// Someone else already moved it on (e.g. it went live).
+			continue
+		}
+		stopped[m.ID] = true
+		result.AbandonedReservations++
+		log.Warn("stopped abandoned reservation",
+			zap.String("monitor_id", m.ID),
+			zap.String("previous_status", string(m.Status)),
+			zap.Time("scheduled_end_time", *end),
+		)
+
+		if err := pods.DeleteWorkerPod(ctx, m.ID); err != nil {
+			result.Errors = append(result.Errors, fmt.Sprintf("delete pod for abandoned reservation %s: %v", m.ID, err))
+		}
+
+		r.sendReconcileWebhook(m, &webhook.Payload{
+			EventType: webhook.EventMonitorError,
+			MonitorID: m.ID,
+			StreamURL: m.StreamURL,
+			Timestamp: now,
+			Data: map[string]interface{}{
+				"reason":                "reservation_abandoned",
+				"reconciliation_action": "stop_abandoned_reservation",
+				"previous_status":       string(m.Status),
+				"scheduled_end_time":    end.UTC().Format(time.RFC3339),
+				"error_details":         "scheduled end time passed without the stream ever going live",
+			},
+			Metadata: m.Metadata,
+		})
+	}
+	return stopped
 }
 
 // CreateMonitorPod creates a pod for a monitor and updates its podName status.
