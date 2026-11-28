@@ -156,18 +156,90 @@ func (s *scriptedYtDlp) GetManifestURL(ctx context.Context, u string) (string, e
 
 var errPermanent = fmt.Errorf("yt-dlp failed: %w: Video unavailable", ytdlp.ErrPermanent)
 
-func TestWaitingModePermanentErrorEndsInError(t *testing.T) {
+var errInvalidURL = fmt.Errorf("yt-dlp failed: %w: %w: unsupported url", ytdlp.ErrInvalidURL, ytdlp.ErrPermanent)
+
+// Private/unavailable errors end the monitor only after the permanent window.
+func TestWaitingModePermanentErrorEndsInErrorAfterWindow(t *testing.T) {
 	yt := &scriptedYtDlp{liveErrs: []error{errPermanent}}
 	w := newFastRetryWorker(&captureWebhookSender{}, &spyCallbackClient{}, yt)
+	w.permanentWindow = 40 * time.Millisecond
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
+	start := time.Now()
 	err := w.waitingMode(ctx)
 	if err == nil || !errors.Is(err, ytdlp.ErrPermanent) {
 		t.Fatalf("err = %v, want permanent error", err)
 	}
-	if yt.liveCalls != permanentFailureThreshold {
-		t.Fatalf("calls = %d, want %d", yt.liveCalls, permanentFailureThreshold)
+	if time.Since(start) < 40*time.Millisecond {
+		t.Fatalf("gave up after %v, before the permanent window", time.Since(start))
+	}
+	if yt.liveCalls <= invalidURLFailureThreshold {
+		t.Fatalf("calls = %d, want more than the count threshold", yt.liveCalls)
+	}
+}
+
+// A reserved stream that stays private until its start must not error early,
+// even beyond the generic failure window, and recovers once it is public.
+func TestWaitingModeReservedPrivateSurvivesUntilStart(t *testing.T) {
+	// 25 consecutive private errors, then live.
+	errs := make([]error, 0, 26)
+	for i := 0; i < 25; i++ {
+		errs = append(errs, errPermanent)
+	}
+	errs = append(errs, nil)
+	yt := &scriptedYtDlp{liveErrs: errs}
+	w := newFastRetryWorker(&captureWebhookSender{}, &spyCallbackClient{}, yt)
+	start := time.Now().Add(10 * time.Minute)
+	w.cfg.ScheduledStartTime = &start
+	w.cfg.DelayThreshold = time.Minute
+	w.permanentWindow = time.Millisecond
+	w.failureWindow = time.Millisecond
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := w.waitingMode(ctx); err != nil {
+		t.Fatalf("waitingMode: %v", err)
+	}
+	if w.getState() != StateMonitoring {
+		t.Fatalf("state = %v, want monitoring", w.getState())
+	}
+}
+
+// Once start + tolerance has passed, a still-private stream ends in error.
+func TestWaitingModeReservedPrivateErrorsAfterTolerance(t *testing.T) {
+	yt := &scriptedYtDlp{liveErrs: []error{errPermanent}}
+	w := newFastRetryWorker(&captureWebhookSender{}, &spyCallbackClient{}, yt)
+	start := time.Now().Add(30 * time.Millisecond)
+	w.cfg.ScheduledStartTime = &start
+	w.cfg.DelayThreshold = 20 * time.Millisecond
+	w.permanentWindow = time.Millisecond
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := w.waitingMode(ctx); err == nil || !errors.Is(err, ytdlp.ErrPermanent) {
+		t.Fatalf("err = %v, want permanent error", err)
+	}
+	if time.Now().Before(start.Add(20 * time.Millisecond)) {
+		t.Fatalf("gave up before scheduled start + tolerance")
+	}
+}
+
+// Invalid-URL errors keep the fast count-based give-up.
+func TestWaitingModeInvalidURLEndsInErrorQuickly(t *testing.T) {
+	yt := &scriptedYtDlp{liveErrs: []error{errInvalidURL}}
+	w := newFastRetryWorker(&captureWebhookSender{}, &spyCallbackClient{}, yt)
+	start := time.Now().Add(time.Hour)
+	w.cfg.ScheduledStartTime = &start
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	err := w.waitingMode(ctx)
+	if err == nil || !ytdlp.IsInvalidURLError(err) {
+		t.Fatalf("err = %v, want invalid URL error", err)
+	}
+	if yt.liveCalls != invalidURLFailureThreshold {
+		t.Fatalf("calls = %d, want %d", yt.liveCalls, invalidURLFailureThreshold)
 	}
 }
 
@@ -210,7 +282,7 @@ func TestMonitoringModeRetriesManifestURL(t *testing.T) {
 }
 
 func TestMonitoringModeManifestPermanentErrorFails(t *testing.T) {
-	yt := &scriptedYtDlp{manifestErr: []error{errPermanent, errPermanent, errPermanent}}
+	yt := &scriptedYtDlp{manifestErr: []error{errInvalidURL, errInvalidURL, errInvalidURL}}
 	w := newFastRetryWorker(&captureWebhookSender{}, &spyCallbackClient{}, yt)
 
 	if _, err := w.getInitialManifestURL(context.Background()); err == nil {

@@ -167,3 +167,17 @@ func TestGetManifestURL_PermanentErrorSkipsFallback(t *testing.T) {
 		t.Fatalf("streamlink must not be tried for a permanent error")
 	}
 }
+
+func TestPermanentError_InvalidURLClassification(t *testing.T) {
+	perr := permanentError(errors.New("exit 1"), "ERROR: Unsupported URL: foo")
+	if !IsInvalidURLError(perr) || !IsPermanentError(perr) {
+		t.Fatalf("err = %v, want invalid-URL and permanent", perr)
+	}
+	perr = permanentError(errors.New("exit 1"), "ERROR: Private video")
+	if IsInvalidURLError(perr) || !IsPermanentError(perr) {
+		t.Fatalf("err = %v, want permanent but not invalid-URL", perr)
+	}
+	if permanentError(errors.New("exit 1"), "timeout") != nil {
+		t.Fatalf("transient stderr must not be permanent")
+	}
+}
