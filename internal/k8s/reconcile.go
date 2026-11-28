@@ -146,6 +146,19 @@ func (r *Reconciler) ReconcileStartup(ctx context.Context) (*ReconcileResult, er
 	// Find missing pods: monitors in the store but no pod
 	for monitorID, monitor := range storeMonitors {
 		if !podMonitors[monitorID] {
+			// The Pod list is a snapshot taken before this loop. A Pod may
+			// have been created since (e.g. the schedule promoter or the
+			// create API sets the phase first, then creates the Pod), so
+			// confirm against the live API before declaring it missing.
+			livePod, err := r.k8sClient.GetWorkerPod(reconcileCtx, monitorID)
+			if err != nil {
+				result.Errors = append(result.Errors, fmt.Sprintf("get pod for %s: %v", monitorID, err))
+				continue
+			}
+			if livePod != nil {
+				continue
+			}
+
 			result.MissingPods++
 			log.Warn("missing pod for active monitor",
 				zap.String("monitor_id", monitorID),
