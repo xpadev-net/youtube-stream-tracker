@@ -1243,3 +1243,30 @@ func TestAnalyzeNewSegments_ContinuesBatchOnWebhookFailure(t *testing.T) {
 		t.Fatal("state must not become error on webhook failure")
 	}
 }
+
+type endedManifestParser struct {
+	stubManifestParser
+	calls int
+}
+
+func (p *endedManifestParser) GetNewSegments(ctx context.Context, manifestURL string, after *manifest.Segment, max int) (*manifest.SegmentBatch, error) {
+	p.calls++
+	return &manifest.SegmentBatch{Ended: true}, nil
+}
+
+// An ended playlist completes the monitor using a single playlist fetch.
+func TestAnalyzeNewSegmentsCompletesOnEndedPlaylist(t *testing.T) {
+	parser := &endedManifestParser{}
+	w := NewWorkerWithDeps(newTestWorkerConfig(), &stubYtDlpClient{}, parser, &stubAnalyzer{}, &captureWebhookSender{}, &spyCallbackClient{})
+	w.currentManifestURL = "https://example.com/manifest.m3u8"
+
+	if err := w.analyzeNewSegments(context.Background()); err != nil {
+		t.Fatalf("analyzeNewSegments: %v", err)
+	}
+	if w.getState() != StateCompleted {
+		t.Fatalf("state = %v, want completed", w.getState())
+	}
+	if parser.calls != 1 {
+		t.Fatalf("GetNewSegments calls = %d, want 1", parser.calls)
+	}
+}

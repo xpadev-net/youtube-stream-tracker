@@ -7,6 +7,7 @@ import "net/http"
 func newTestParser() *Parser {
 	return &Parser{
 		httpClient:      http.DefaultClient,
+		segmentClient:   http.DefaultClient,
 		maxSegmentBytes: 1024,
 	}
 }
