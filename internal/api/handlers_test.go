@@ -464,7 +464,6 @@ func TestRequestBodyTooLarge(t *testing.T) {
 	router.POST("/api/v1/monitors", h.CreateMonitor)
 	router.PATCH("/api/v1/monitors/:monitor_id", h.PatchMonitor)
 	router.PUT("/internal/v1/monitors/:monitor_id/status", h.UpdateMonitorStatus)
-	router.POST("/internal/v1/monitors/:monitor_id/terminate", h.TerminateMonitor)
 
 	big := `{"stream_url":"https://www.youtube.com/watch?v=dQw4w9WgXcQ","callback_url":"https://example.com","metadata":{"x":"` +
 		strings.Repeat("a", maxRequestBodyBytes) + `"}}`
@@ -477,7 +476,6 @@ func TestRequestBodyTooLarge(t *testing.T) {
 		{"POST", "/api/v1/monitors"},
 		{"PATCH", "/api/v1/monitors/" + id},
 		{"PUT", "/internal/v1/monitors/" + id + "/status"},
-		{"POST", "/internal/v1/monitors/" + id + "/terminate"},
 	} {
 		w := doJSON(router, tc.method, tc.path, big)
 		if w.Code != http.StatusRequestEntityTooLarge {

@@ -20,15 +20,19 @@ gateway:
   # per-client rate limiting sees the real client IP, e.g. "10.0.0.0/8".
   trustedProxies: ""
   # Workers receive a per-monitor token derived from the internal API key.
-  # While true, the gateway also accepts the master internal key on the
-  # internal API so workers started before the upgrade keep working. Set to
-  # false once all old worker Pods are gone.
-  allowLegacyInternalKey: true
+  # Default false: the gateway rejects the master internal key on the internal
+  # API. If worker Pods started before upgrading to per-monitor tokens are
+  # still running, temporarily set this to true so they keep reporting, then
+  # set it back to false once those Pods are gone.
+  allowLegacyInternalKey: false
   # Rolling upgrade from a version without per-monitor tokens: during the
   # rollout, old Gateway replicas still reject derived tokens. To avoid lost
   # callbacks, first `helm upgrade` with legacyWorkerInternalKey=true (new
   # workers keep getting the master key), then once all Gateways run the new
-  # version upgrade again with it set back to false. Default false.
+  # version upgrade again with it set back to false. Requires
+  # allowLegacyInternalKey=true as well (workers holding the master key are
+  # otherwise rejected); keep both true until all such workers have exited.
+  # Default false.
   legacyWorkerInternalKey: false
   resources:
     limits:

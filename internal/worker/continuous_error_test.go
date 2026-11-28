@@ -69,9 +69,6 @@ func TestWebhookFailureKeepsMonitoringAndRetriesInOrder(t *testing.T) {
 	// Queued behind the still-pending first event.
 	w.sendWebhook(context.Background(), webhook.EventAlertBlackout, nil)
 
-	if cb.terminateCalled {
-		t.Fatalf("monitor must not be terminated on webhook failure")
-	}
 	if w.getState() == StateError {
 		t.Fatalf("state must not become error on webhook failure")
 	}
@@ -102,7 +99,7 @@ func TestWebhookOutboxGivesUpAfterMaxAgeWithoutTerminating(t *testing.T) {
 	if dropped != 1 {
 		t.Fatalf("dropped = %d, want 1", dropped)
 	}
-	if cb.terminateCalled || w.getState() == StateError {
+	if w.getState() == StateError {
 		t.Fatalf("webhook failure must not end the monitor")
 	}
 }

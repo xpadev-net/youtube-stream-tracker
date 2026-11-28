@@ -194,11 +194,11 @@ func main() {
 	v1 := router.Group("/api/v1")
 	v1.Use(httpapi.APIKeyAuth(cfg.APIKey))
 	{
-		v1.POST("/monitors", httpapi.RateLimit(25, time.Minute), handler.CreateMonitor)
-		v1.GET("/monitors", httpapi.RateLimit(100, time.Minute), handler.ListMonitors)
-		v1.GET("/monitors/:monitor_id", httpapi.RateLimit(100, time.Minute), handler.GetMonitor)
-		v1.PATCH("/monitors/:monitor_id", httpapi.RateLimit(25, time.Minute), handler.PatchMonitor)
-		v1.DELETE("/monitors/:monitor_id", httpapi.RateLimit(25, time.Minute), handler.DeleteMonitor)
+		v1.POST("/monitors", httpapi.RateLimit("create", 25, time.Minute), handler.CreateMonitor)
+		v1.GET("/monitors", httpapi.RateLimit("list", 100, time.Minute), handler.ListMonitors)
+		v1.GET("/monitors/:monitor_id", httpapi.RateLimit("get", 100, time.Minute), handler.GetMonitor)
+		v1.PATCH("/monitors/:monitor_id", httpapi.RateLimit("patch", 25, time.Minute), handler.PatchMonitor)
+		v1.DELETE("/monitors/:monitor_id", httpapi.RateLimit("delete", 25, time.Minute), handler.DeleteMonitor)
 	}
 
 	// Internal API (internal API key auth required)
@@ -206,7 +206,6 @@ func main() {
 	internal.Use(httpapi.InternalAPIKeyAuth(cfg.InternalAPIKey, cfg.AllowLegacyInternalKey))
 	{
 		internal.PUT("/monitors/:monitor_id/status", handler.UpdateMonitorStatus)
-		internal.POST("/monitors/:monitor_id/terminate", handler.TerminateMonitor)
 	}
 
 	// Create HTTP server

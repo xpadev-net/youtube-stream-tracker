@@ -211,8 +211,8 @@ func (l *rateLimiter) getLimiter(key string) *rate.Limiter {
 	return limiter
 }
 
-func (r *limiterRegistry) get(limit int, window time.Duration) *rateLimiter {
-	key := fmt.Sprintf("%d/%s", limit, window)
+func (r *limiterRegistry) get(name string, limit int, window time.Duration) *rateLimiter {
+	key := fmt.Sprintf("%s/%d/%s", name, limit, window)
 
 	r.mu.Lock()
 	limiter, exists := r.limiters[key]
@@ -263,8 +263,10 @@ func (r *limiterRegistry) cleanupLoop(ctx context.Context) {
 }
 
 // RateLimit returns a middleware that enforces a token-bucket rate limit by key.
-func RateLimit(limit int, window time.Duration) gin.HandlerFunc {
-	limiter := sharedLimiters.get(limit, window)
+// name identifies the route: each distinct name gets its own bucket per client,
+// so heavy use of one route (e.g. PATCH) cannot exhaust another (e.g. POST).
+func RateLimit(name string, limit int, window time.Duration) gin.HandlerFunc {
+	limiter := sharedLimiters.get(name, limit, window)
 	return func(c *gin.Context) {
 		key := c.GetHeader(HeaderAPIKey)
 		if key == "" {

@@ -49,17 +49,9 @@ func (f *failingWebhookSender) Send(ctx context.Context, url string, payload *we
 }
 
 type spyCallbackClient struct {
-	terminateCalled bool
-	terminateReason string
 }
 
 func (s *spyCallbackClient) ReportStatus(ctx context.Context, monitorID string, status model.MonitorStatus, update *StatusUpdate) error {
-	return nil
-}
-
-func (s *spyCallbackClient) TerminateMonitor(ctx context.Context, monitorID string, reason string) error {
-	s.terminateCalled = true
-	s.terminateReason = reason
 	return nil
 }
 
