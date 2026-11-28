@@ -4,7 +4,10 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestGetLatestSegmentHLSMediaPlaylist(t *testing.T) {
@@ -123,7 +126,7 @@ func TestGetLatestSegmentHLSEmptyPlaylist(t *testing.T) {
 	}
 }
 
-func TestIsEndListHLSLive(t *testing.T) {
+func TestGetNewSegmentsHLSLiveNotEnded(t *testing.T) {
 	m3u8 := `#EXTM3U
 #EXT-X-VERSION:3
 #EXT-X-TARGETDURATION:10
@@ -142,16 +145,16 @@ segment2.ts
 
 	parser := newTestParser()
 
-	ended, err := parser.IsEndList(context.Background(), server.URL+"/live.m3u8")
+	batch, err := parser.GetNewSegments(context.Background(), server.URL+"/live.m3u8", nil, 5)
 	if err != nil {
-		t.Fatalf("IsEndList error: %v", err)
+		t.Fatalf("GetNewSegments error: %v", err)
 	}
-	if ended {
-		t.Fatalf("IsEndList = true, want false for live playlist")
+	if batch.Ended {
+		t.Fatalf("Ended = true, want false for live playlist")
 	}
 }
 
-func TestIsEndListHLSEnded(t *testing.T) {
+func TestGetNewSegmentsHLSEnded(t *testing.T) {
 	m3u8 := `#EXTM3U
 #EXT-X-VERSION:3
 #EXT-X-TARGETDURATION:10
@@ -171,12 +174,12 @@ segment2.ts
 
 	parser := newTestParser()
 
-	ended, err := parser.IsEndList(context.Background(), server.URL+"/ended.m3u8")
+	batch, err := parser.GetNewSegments(context.Background(), server.URL+"/ended.m3u8", nil, 5)
 	if err != nil {
-		t.Fatalf("IsEndList error: %v", err)
+		t.Fatalf("GetNewSegments error: %v", err)
 	}
-	if !ended {
-		t.Fatalf("IsEndList = false, want true for ended playlist")
+	if !batch.Ended {
+		t.Fatalf("Ended = false, want true for ended playlist")
 	}
 }
 
@@ -388,5 +391,85 @@ e.ts
 	}
 	if len(b.Segments) != 2 || b.Segments[0].URL != server.URL+"/d.ts" || b.Segments[1].URL != server.URL+"/e.ts" || b.Skipped != 0 {
 		t.Fatalf("got %+v skipped=%d", b.Segments, b.Skipped)
+	}
+}
+
+// One cycle must cost one playlist request (end detection shares the fetch).
+func TestGetNewSegmentsSinglePlaylistRequest(t *testing.T) {
+	var hits int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&hits, 1)
+		_, _ = w.Write([]byte(hlsWindow))
+	}))
+	defer server.Close()
+
+	if _, err := newTestParser().GetNewSegments(context.Background(), server.URL+"/live.m3u8", nil, 5); err != nil {
+		t.Fatal(err)
+	}
+	if got := atomic.LoadInt32(&hits); got != 1 {
+		t.Fatalf("playlist requests = %d, want 1", got)
+	}
+}
+
+func TestGetNewSegmentsEndedEmptyPlaylist(t *testing.T) {
+	server := newHLSServer(t, "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n#EXT-X-ENDLIST\n")
+	batch, err := newTestParser().GetNewSegments(context.Background(), server.URL+"/e.m3u8", nil, 5)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !batch.Ended || len(batch.Segments) != 0 {
+		t.Fatalf("batch = %+v, want ended with no segments", batch)
+	}
+}
+
+func TestManifestBodyLimit(t *testing.T) {
+	big := hlsWindow + "#" + strings.Repeat("x", maxManifestBytes) + "\n"
+	server := newHLSServer(t, big)
+	if _, err := newTestParser().GetNewSegments(context.Background(), server.URL+"/big.m3u8", nil, 5); err == nil || !strings.Contains(err.Error(), "exceeds max size") {
+		t.Fatalf("err = %v, want size limit error", err)
+	}
+}
+
+func TestDASHManifestBodyLimit(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("<MPD>" + strings.Repeat(" ", maxManifestBytes) + "</MPD>"))
+	}))
+	defer server.Close()
+	if _, err := newTestParser().GetLatestSegment(context.Background(), server.URL+"/a.mpd"); err == nil || !strings.Contains(err.Error(), "exceeds max size") {
+		t.Fatalf("err = %v, want size limit error", err)
+	}
+}
+
+// Segments use their own (longer) timeout, independent of the manifest one.
+func TestFetchSegmentUsesSegmentTimeout(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(150 * time.Millisecond)
+		_, _ = w.Write([]byte("data"))
+	}))
+	defer server.Close()
+
+	p := newTestParser()
+	p.httpClient = &http.Client{Timeout: 50 * time.Millisecond}
+	p.segmentClient = &http.Client{Timeout: 2 * time.Second}
+	if _, err := p.FetchSegment(context.Background(), server.URL+"/s.ts"); err != nil {
+		t.Fatalf("segment fetch should use segment timeout: %v", err)
+	}
+	if _, err := p.GetNewSegments(context.Background(), server.URL+"/m.m3u8", nil, 5); err == nil {
+		t.Fatalf("manifest fetch should use the short manifest timeout")
+	}
+}
+
+func TestGetNewSegmentsSelfReferencingMasterPlaylist(t *testing.T) {
+	var hits int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&hits, 1)
+		_, _ = w.Write([]byte("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=100\nloop.m3u8\n"))
+	}))
+	defer server.Close()
+	if _, err := newTestParser().GetNewSegments(context.Background(), server.URL+"/loop.m3u8", nil, 5); err == nil || !strings.Contains(err.Error(), "recursion depth") {
+		t.Fatalf("err = %v, want recursion depth error", err)
+	}
+	if got := atomic.LoadInt32(&hits); got > maxMasterDepth+1 {
+		t.Fatalf("requests = %d, want <= %d", got, maxMasterDepth+1)
 	}
 }

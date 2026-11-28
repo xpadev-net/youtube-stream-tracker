@@ -49,7 +49,6 @@ type WebhookSender interface {
 // ManifestParser provides manifest parsing operations.
 type ManifestParser interface {
 	GetNewSegments(ctx context.Context, manifestURL string, after *manifest.Segment, maxSegments int) (*manifest.SegmentBatch, error)
-	IsEndList(ctx context.Context, manifestURL string) (bool, error)
 	FetchSegment(ctx context.Context, segmentURL string) ([]byte, error)
 }
 
@@ -165,7 +164,7 @@ func NewWorkerWithDeps(
 		ytdlpClient = ytdlp.NewClient(cfg.YtDlpPath, cfg.StreamlinkPath, cfg.HTTPProxy, cfg.HTTPSProxy)
 	}
 	if manifestParser == nil {
-		manifestParser = manifest.NewParserWithLimit(cfg.ManifestFetchTimeout, cfg.SegmentMaxBytes)
+		manifestParser = manifest.NewParserWithLimit(cfg.ManifestFetchTimeout, cfg.SegmentFetchTimeout, cfg.SegmentMaxBytes)
 	}
 	if analyzer == nil {
 		analyzer = ffmpeg.NewAnalyzer(cfg.FFmpegPath, cfg.FFprobePath, "/tmp/segments", cfg.SilenceDBThreshold)
@@ -574,21 +573,18 @@ func (w *Worker) analyzeNewSegments(ctx context.Context) error {
 		return nil
 	}
 
-	isEndList, err := w.manifestParser.IsEndList(ctx, manifestURL)
+	// A single playlist fetch yields both the end-of-stream flag and the
+	// new segments.
+	batch, err := w.manifestParser.GetNewSegments(ctx, manifestURL, after, maxSegmentsPerCycle)
 	if err != nil {
-		return fmt.Errorf("check endlist: %w", err)
+		return fmt.Errorf("get new segments: %w", err)
 	}
-	if isEndList {
+	if batch.Ended {
 		w.sendWebhook(ctx, webhook.EventStreamEnded, map[string]interface{}{
 			"reason": "endlist_detected",
 		})
 		w.setState(StateCompleted)
 		return nil
-	}
-
-	batch, err := w.manifestParser.GetNewSegments(ctx, manifestURL, after, maxSegmentsPerCycle)
-	if err != nil {
-		return fmt.Errorf("get new segments: %w", err)
 	}
 
 	if len(batch.Segments) == 0 {

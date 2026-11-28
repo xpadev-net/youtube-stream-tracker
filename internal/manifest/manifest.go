@@ -1,6 +1,7 @@
 package manifest
 
 import (
+	"bytes"
 	"context"
 	"encoding/xml"
 	"fmt"
@@ -27,29 +28,55 @@ type Segment struct {
 	MediaType string // "hls" or "dash"
 }
 
+const (
+	defaultMaxSegmentBytes = 10 * 1024 * 1024
+	// maxManifestBytes caps the body read for a manifest/MPD. Real playlists
+	// are a few tens of KiB; this only guards against hostile/broken servers.
+	maxManifestBytes = 2 * 1024 * 1024
+	// maxMasterDepth bounds master->variant redirection (guards against
+	// self-referencing master playlists).
+	maxMasterDepth = 4
+)
+
 // Parser handles manifest parsing.
 type Parser struct {
-	httpClient      *http.Client
+	// httpClient fetches manifests (short timeout).
+	httpClient *http.Client
+	// segmentClient downloads media segments (longer timeout, since a segment
+	// can be several MiB over a slow link).
+	segmentClient   *http.Client
 	maxSegmentBytes int64
 }
 
-// NewParser creates a new manifest parser.
+// NewParser creates a new manifest parser that uses the same timeout for
+// manifests and segments.
 func NewParser(timeout time.Duration) *Parser {
+	return NewParserWithLimit(timeout, timeout, defaultMaxSegmentBytes)
+}
+
+// NewParserWithLimit creates a manifest parser with separate manifest and
+// segment fetch timeouts and a segment size limit.
+func NewParserWithLimit(manifestTimeout, segmentTimeout time.Duration, maxSegmentBytes int64) *Parser {
+	if maxSegmentBytes <= 0 {
+		maxSegmentBytes = defaultMaxSegmentBytes
+	}
 	return &Parser{
-		httpClient:      validation.NewSafeHTTPClient(timeout),
-		maxSegmentBytes: 10 * 1024 * 1024,
+		httpClient:      validation.NewSafeHTTPClient(manifestTimeout),
+		segmentClient:   validation.NewSafeHTTPClient(segmentTimeout),
+		maxSegmentBytes: maxSegmentBytes,
 	}
 }
 
-// NewParserWithLimit creates a manifest parser with a segment size limit.
-func NewParserWithLimit(timeout time.Duration, maxSegmentBytes int64) *Parser {
-	if maxSegmentBytes <= 0 {
-		maxSegmentBytes = 10 * 1024 * 1024
+// readManifestBody reads at most maxManifestBytes of body.
+func readManifestBody(body io.Reader) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(body, maxManifestBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("read manifest: %w", err)
 	}
-	return &Parser{
-		httpClient:      validation.NewSafeHTTPClient(timeout),
-		maxSegmentBytes: maxSegmentBytes,
+	if len(data) > maxManifestBytes {
+		return nil, fmt.Errorf("manifest exceeds max size of %d bytes", maxManifestBytes)
 	}
+	return data, nil
 }
 
 // GetLatestSegment retrieves the latest segment from the manifest URL.
@@ -68,7 +95,7 @@ func (p *Parser) GetLatestSegment(ctx context.Context, manifestURL string) (*Seg
 
 // getLatestHLSSegment retrieves the latest segment from an HLS manifest.
 func (p *Parser) getLatestHLSSegment(ctx context.Context, manifestURL string) (*Segment, error) {
-	mediapl, baseURL, err := p.fetchHLSMediaPlaylist(ctx, manifestURL)
+	mediapl, baseURL, err := p.fetchHLSMediaPlaylist(ctx, manifestURL, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -77,7 +104,10 @@ func (p *Parser) getLatestHLSSegment(ctx context.Context, manifestURL string) (*
 
 // fetchHLSMediaPlaylist fetches the media playlist for manifestURL. When the
 // URL points at a master playlist, the lowest bandwidth variant is followed.
-func (p *Parser) fetchHLSMediaPlaylist(ctx context.Context, manifestURL string) (*m3u8.MediaPlaylist, *url.URL, error) {
+func (p *Parser) fetchHLSMediaPlaylist(ctx context.Context, manifestURL string, depth int) (*m3u8.MediaPlaylist, *url.URL, error) {
+	if depth > maxMasterDepth {
+		return nil, nil, fmt.Errorf("max master->media recursion depth exceeded")
+	}
 	req, err := http.NewRequestWithContext(ctx, "GET", manifestURL, nil)
 	if err != nil {
 		return nil, nil, fmt.Errorf("create request: %w", err)
@@ -93,7 +123,11 @@ func (p *Parser) fetchHLSMediaPlaylist(ctx context.Context, manifestURL string) 
 		return nil, nil, fmt.Errorf("manifest fetch failed with status %d", resp.StatusCode)
 	}
 
-	playlist, listType, err := m3u8.DecodeFrom(resp.Body, true)
+	body, err := readManifestBody(resp.Body)
+	if err != nil {
+		return nil, nil, err
+	}
+	playlist, listType, err := m3u8.DecodeFrom(bytes.NewReader(body), true)
 	if err != nil {
 		return nil, nil, fmt.Errorf("decode manifest: %w", err)
 	}
@@ -120,7 +154,7 @@ func (p *Parser) fetchHLSMediaPlaylist(ctx context.Context, manifestURL string) 
 			return nil, nil, fmt.Errorf("resolve variant URL: %w", err)
 		}
 
-		return p.fetchHLSMediaPlaylist(ctx, mediaURL)
+		return p.fetchHLSMediaPlaylist(ctx, mediaURL, depth+1)
 	default:
 		return nil, nil, fmt.Errorf("unknown playlist type")
 	}
@@ -134,6 +168,10 @@ type SegmentBatch struct {
 	// playlist window, or dropped because of the per-call limit) between the
 	// reference segment and the first returned segment.
 	Skipped uint64
+	// Ended is true when the playlist carries EXT-X-ENDLIST (the stream has
+	// finished). It comes from the same fetch as Segments, so callers need no
+	// separate request to detect the end.
+	Ended bool
 }
 
 // GetNewSegments returns the segments that appeared after the segment `after`,
@@ -150,15 +188,20 @@ func (p *Parser) GetNewSegments(ctx context.Context, manifestURL string, after *
 		return selectNewSegments([]*Segment{seg}, after, maxSegments), nil
 	}
 
-	mediapl, baseURL, err := p.fetchHLSMediaPlaylist(ctx, manifestURL)
+	mediapl, baseURL, err := p.fetchHLSMediaPlaylist(ctx, manifestURL, 0)
 	if err != nil {
 		return nil, err
+	}
+	if mediapl.Closed && mediapl.Count() == 0 {
+		return &SegmentBatch{Ended: true}, nil
 	}
 	segs, err := p.collectHLSSegments(mediapl, baseURL)
 	if err != nil {
 		return nil, err
 	}
-	return selectNewSegments(segs, after, maxSegments), nil
+	batch := selectNewSegments(segs, after, maxSegments)
+	batch.Ended = mediapl.Closed
+	return batch, nil
 }
 
 // collectHLSSegments returns all non-nil segments of a media playlist.
@@ -242,65 +285,6 @@ func (p *Parser) extractLatestFromMediaPlaylist(mediapl *m3u8.MediaPlaylist, bas
 	return segs[len(segs)-1], nil
 }
 
-// IsEndList returns true if the playlist is marked as ended (EXT-X-ENDLIST).
-const maxIsEndListDepth = 4
-
-func (p *Parser) IsEndList(ctx context.Context, manifestURL string) (bool, error) {
-	if isDASHManifestURL(manifestURL) {
-		return false, nil
-	}
-	return p.isEndListWithDepth(ctx, manifestURL, 0)
-}
-
-func (p *Parser) isEndListWithDepth(ctx context.Context, manifestURL string, depth int) (bool, error) {
-	if depth > maxIsEndListDepth {
-		return false, fmt.Errorf("max master->media recursion depth exceeded")
-	}
-
-	req, err := http.NewRequestWithContext(ctx, "GET", manifestURL, nil)
-	if err != nil {
-		return false, fmt.Errorf("create request: %w", err)
-	}
-
-	resp, err := p.httpClient.Do(req)
-	if err != nil {
-		return false, fmt.Errorf("fetch manifest: %w", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return false, fmt.Errorf("manifest fetch failed with status %d", resp.StatusCode)
-	}
-
-	playlist, listType, err := m3u8.DecodeFrom(resp.Body, true)
-	if err != nil {
-		return false, fmt.Errorf("decode manifest: %w", err)
-	}
-
-	switch listType {
-	case m3u8.MEDIA:
-		mediapl := playlist.(*m3u8.MediaPlaylist)
-		return mediapl.Closed, nil
-	case m3u8.MASTER:
-		masterpl := playlist.(*m3u8.MasterPlaylist)
-		if len(masterpl.Variants) == 0 {
-			return false, fmt.Errorf("master playlist has no variants")
-		}
-		baseURL, err := url.Parse(manifestURL)
-		if err != nil {
-			return false, fmt.Errorf("parse manifest URL: %w", err)
-		}
-		variant := lowestBandwidthVariant(masterpl.Variants)
-		mediaURL, err := resolveURL(baseURL, variant.URI)
-		if err != nil {
-			return false, fmt.Errorf("resolve variant URL: %w", err)
-		}
-		return p.isEndListWithDepth(ctx, mediaURL, depth+1)
-	default:
-		return false, fmt.Errorf("unknown playlist type")
-	}
-}
-
 // getLatestDASHSegment retrieves the latest segment from a DASH manifest.
 // Note: This is a simplified implementation. Full DASH support would require
 // a dedicated MPD parser library.
@@ -321,7 +305,11 @@ func (p *Parser) getLatestDASHSegment(ctx context.Context, manifestURL string) (
 	}
 
 	var mpd dashMPD
-	if err := xml.NewDecoder(resp.Body).Decode(&mpd); err != nil {
+	body, err := readManifestBody(resp.Body)
+	if err != nil {
+		return nil, err
+	}
+	if err := xml.NewDecoder(bytes.NewReader(body)).Decode(&mpd); err != nil {
 		return nil, fmt.Errorf("decode mpd: %w", err)
 	}
 
@@ -355,7 +343,7 @@ func (p *Parser) FetchSegment(ctx context.Context, segmentURL string) ([]byte, e
 		return nil, fmt.Errorf("create request: %w", err)
 	}
 
-	resp, err := p.httpClient.Do(req)
+	resp, err := p.segmentClient.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("fetch segment: %w", err)
 	}
