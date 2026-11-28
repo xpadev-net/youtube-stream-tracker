@@ -6,6 +6,15 @@ import (
 	"testing"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	dynamicfake "k8s.io/client-go/dynamic/fake"
+	"k8s.io/client-go/kubernetes/fake"
+
+	"github.com/xpadev-net/youtube-stream-tracker/internal/k8s/apis/streamtracker/v1alpha1"
+	"github.com/xpadev-net/youtube-stream-tracker/internal/k8s/store"
 	"github.com/xpadev-net/youtube-stream-tracker/internal/model"
 )
 
@@ -135,5 +144,132 @@ func TestStopAbandonedReservationsLiveDeadlineExtended(t *testing.T) {
 
 	if got["a"] || tr.live["a"] != model.StatusScheduled || len(pods.deleted) != 0 {
 		t.Errorf("extended reservation must not be stopped: stopped=%v live=%s deleted=%v", got["a"], tr.live["a"], pods.deleted)
+	}
+}
+
+// --- full ReconcileStartup tests ---
+
+func newReconcileFixture(t *testing.T, runInformer bool) (*Reconciler, *store.Store, *fake.Clientset) {
+	t.Helper()
+	scheme := runtime.NewScheme()
+	dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(scheme, map[schema.GroupVersionResource]string{
+		v1alpha1.GVR: "StreamMonitorList",
+	})
+	s := store.NewStore(dyn, "default")
+	if runInformer {
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+		go s.Run(ctx)
+		syncCtx, syncCancel := context.WithTimeout(ctx, 5*time.Second)
+		defer syncCancel()
+		if !s.WaitForCacheSync(syncCtx) {
+			t.Fatal("timed out waiting for cache sync")
+		}
+	}
+	cs := fake.NewSimpleClientset()
+	c := &Client{clientset: cs, namespace: "default"}
+	return NewReconciler(c, s, nil, "", time.Second), s, cs
+}
+
+func addWorkerPod(t *testing.T, cs *fake.Clientset, monitorID string) {
+	t.Helper()
+	_, err := cs.CoreV1().Pods("default").Create(context.Background(), &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      PodNamePrefix + monitorID,
+			Namespace: "default",
+			Labels:    map[string]string{LabelApp: LabelAppValue, LabelMonitorID: monitorID},
+		},
+	}, metav1.CreateOptions{})
+	if err != nil {
+		t.Fatalf("create pod: %v", err)
+	}
+}
+
+func podExists(t *testing.T, cs *fake.Clientset, monitorID string) bool {
+	t.Helper()
+	_, err := cs.CoreV1().Pods("default").Get(context.Background(), PodNamePrefix+monitorID, metav1.GetOptions{})
+	return err == nil
+}
+
+// A Pod whose live monitor is active but absent from the (stale) cached
+// snapshot — e.g. just created by the schedule promoter — must be kept.
+func TestReconcileStartupKeepsPodOfLiveActiveMonitorMissingFromSnapshot(t *testing.T) {
+	// Informer not running: the cache snapshot is empty, as if stale.
+	r, s, cs := newReconcileFixture(t, false)
+	if _, err := s.Create(context.Background(), store.CreateMonitorParams{
+		ID: "promoted", StreamURL: "https://www.youtube.com/watch?v=promoted", CallbackURL: "https://example.com/cb",
+		Config: model.DefaultMonitorConfig(), InitialPhase: model.StatusInitializing,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	addWorkerPod(t, cs, "promoted")
+
+	result, err := r.ReconcileStartup(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !podExists(t, cs, "promoted") {
+		t.Error("Pod of a live-active monitor was deleted")
+	}
+	if result.OrphanedPods != 0 {
+		t.Errorf("OrphanedPods = %d, want 0", result.OrphanedPods)
+	}
+}
+
+// A truly orphaned Pod (no StreamMonitor at all) is still deleted.
+func TestReconcileStartupDeletesTrulyOrphanedPod(t *testing.T) {
+	r, _, cs := newReconcileFixture(t, false)
+	addWorkerPod(t, cs, "ghost")
+
+	result, err := r.ReconcileStartup(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if podExists(t, cs, "ghost") || result.OrphanedPods != 1 {
+		t.Errorf("orphan not cleaned up: exists=%v orphaned=%d", podExists(t, cs, "ghost"), result.OrphanedPods)
+	}
+}
+
+// An abandoned reservation is handled exactly once: it must not also be
+// counted as a missing, zombie or orphaned Pod in the same pass.
+func TestReconcileStartupAbandonedReservationHandledOnce(t *testing.T) {
+	r, s, cs := newReconcileFixture(t, true)
+	ctx := context.Background()
+	end := time.Now().Add(-time.Hour)
+	cfg := model.DefaultMonitorConfig()
+	cfg.ScheduledEndTime = &end
+	for _, id := range []string{"gone-pod", "with-pod"} {
+		if _, err := s.Create(ctx, store.CreateMonitorParams{
+			ID: id, StreamURL: "https://www.youtube.com/watch?v=" + id, CallbackURL: "https://example.com/cb",
+			Config: cfg, InitialPhase: model.StatusWaiting,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// "with-pod" has a Pod; "gone-pod" does not (would be "missing" otherwise).
+	addWorkerPod(t, cs, "with-pod")
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		a, errA := s.GetByID(ctx, "gone-pod")
+		b, errB := s.GetByID(ctx, "with-pod")
+		if errA == nil && errB == nil && a.Status == model.StatusWaiting && b.Status == model.StatusWaiting {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	result, err := r.ReconcileStartup(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.AbandonedReservations != 2 {
+		t.Errorf("AbandonedReservations = %d, want 2", result.AbandonedReservations)
+	}
+	if result.MissingPods != 0 || result.ZombiePods != 0 || result.OrphanedPods != 0 {
+		t.Errorf("abandoned reservations double-handled: missing=%d zombie=%d orphaned=%d", result.MissingPods, result.ZombiePods, result.OrphanedPods)
+	}
+	if podExists(t, cs, "with-pod") {
+		t.Error("Pod of abandoned reservation was not deleted")
 	}
 }
