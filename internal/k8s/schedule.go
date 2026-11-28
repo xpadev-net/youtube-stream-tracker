@@ -82,57 +82,84 @@ func (p *SchedulePromoter) RunPeriodic(ctx context.Context, interval time.Durati
 // the caller that wins it creates the Pod; this keeps promotion exactly-once
 // even if ticks overlap or another gateway replica races us.
 func (p *SchedulePromoter) tick(ctx context.Context) {
-	monitors, err := p.store.ListScheduled(ctx)
-	if err != nil {
-		log.Error("schedule promoter: failed to list scheduled monitors", zap.Error(err))
-		return
-	}
-
-	deadline := p.now().Add(p.leadTime)
-	for _, m := range monitors {
+	for _, m := range p.dueMonitors(ctx) {
 		if ctx.Err() != nil {
 			return
 		}
-		if m.Config.ScheduledStartTime == nil || m.Config.ScheduledStartTime.After(deadline) {
-			continue
-		}
-
-		live, won, err := p.store.TransitionStatus(ctx, m.ID, model.StatusScheduled, model.StatusInitializing)
-		if err != nil {
-			log.Error("schedule promoter: failed to promote reservation",
-				zap.String("monitor_id", m.ID), zap.Error(err))
-			continue
-		}
-		if !won {
-			continue
-		}
-
-		m = live
-
-		// The cached copy may predate a PATCH (e.g. the start time was
-		// postponed); re-check eligibility against the live spec.
-		if m.Config.ScheduledStartTime == nil || m.Config.ScheduledStartTime.After(deadline) {
-			p.revert(ctx, m.ID)
-			continue
-		}
-
-		if err := p.reconciler.CreateMonitorPod(ctx, m, p.internalAPIKey, p.webhookSigningKey, p.secretsName, p.internalKeyName, p.signingKeyName); err != nil {
-			log.Error("schedule promoter: failed to create pod for promoted reservation",
-				zap.String("monitor_id", m.ID), zap.Error(err))
-			// Return the reservation to "scheduled" so the next tick retries.
-			// Otherwise it would sit in "initializing" with no Pod and the
-			// reconciler's missing-Pod pass would mark it "error".
-			p.revert(ctx, m.ID)
-			continue
-		}
-		log.Info("promoted reservation", zap.String("monitor_id", m.ID))
+		// Bound each attempt so one stalled Kubernetes request cannot block
+		// the remaining reservations or later ticks.
+		attemptCtx, cancel := context.WithTimeout(ctx, promoteAttemptTimeout)
+		p.promote(attemptCtx, m)
+		cancel()
 	}
 }
 
+// promoteAttemptTimeout bounds the Kubernetes calls made for one reservation.
+const promoteAttemptTimeout = 30 * time.Second
+
+// revertTimeout bounds the cleanup write that returns a monitor to
+// "scheduled". It is deliberately detached from the attempt's context so a
+// cancelled or expired context (e.g. during shutdown) cannot prevent it.
+const revertTimeout = 10 * time.Second
+
+func (p *SchedulePromoter) dueMonitors(ctx context.Context) []*model.Monitor {
+	monitors, err := p.store.ListScheduled(ctx)
+	if err != nil {
+		log.Error("schedule promoter: failed to list scheduled monitors", zap.Error(err))
+		return nil
+	}
+
+	deadline := p.now().Add(p.leadTime)
+	var due []*model.Monitor
+	for _, m := range monitors {
+		if m.Config.ScheduledStartTime == nil || m.Config.ScheduledStartTime.After(deadline) {
+			continue
+		}
+		due = append(due, m)
+	}
+	return due
+}
+
+// promote moves one due reservation to initializing and creates its Pod.
+func (p *SchedulePromoter) promote(ctx context.Context, m *model.Monitor) {
+	live, won, err := p.store.TransitionStatus(ctx, m.ID, model.StatusScheduled, model.StatusInitializing)
+	if err != nil {
+		log.Error("schedule promoter: failed to promote reservation",
+			zap.String("monitor_id", m.ID), zap.Error(err))
+		return
+	}
+	if !won {
+		return
+	}
+	m = live
+
+	// The cached copy may predate a PATCH (e.g. the start time was
+	// postponed); re-check eligibility against the live spec.
+	if m.Config.ScheduledStartTime == nil || m.Config.ScheduledStartTime.After(p.now().Add(p.leadTime)) {
+		p.revert(ctx, m.ID)
+		return
+	}
+
+	if err := p.reconciler.CreateMonitorPod(ctx, m, p.internalAPIKey, p.webhookSigningKey, p.secretsName, p.internalKeyName, p.signingKeyName); err != nil {
+		log.Error("schedule promoter: failed to create pod for promoted reservation",
+			zap.String("monitor_id", m.ID), zap.Error(err))
+		// Return the reservation to "scheduled" so the next tick retries.
+		// Otherwise it would sit in "initializing" with no Pod and the
+		// reconciler's missing-Pod pass would mark it "error".
+		p.revert(ctx, m.ID)
+		return
+	}
+	log.Info("promoted reservation", zap.String("monitor_id", m.ID))
+}
+
 // revert returns a just-promoted monitor to "scheduled" so a later tick
-// reconsiders it.
+// reconsiders it. It uses its own bounded context, detached from ctx's
+// cancellation, so shutdown or an expired attempt deadline cannot strand the
+// monitor in "initializing" without a Pod.
 func (p *SchedulePromoter) revert(ctx context.Context, id string) {
-	if _, err := p.store.UpdateStatusWithCondition(ctx, id, model.StatusInitializing, model.StatusScheduled); err != nil {
+	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), revertTimeout)
+	defer cancel()
+	if _, err := p.store.UpdateStatusWithCondition(rctx, id, model.StatusInitializing, model.StatusScheduled); err != nil {
 		log.Error("schedule promoter: failed to revert promotion",
 			zap.String("monitor_id", id), zap.Error(err))
 	}
