@@ -142,6 +142,7 @@ type Worker struct {
 	failureWindow    time.Duration // give up after this long without any success
 	failureBackoff   time.Duration // initial retry wait after a failure
 	failureBackoffMx time.Duration // cap of the retry wait
+	permanentWindow  time.Duration // tolerate private/unavailable errors this long (longer with a reservation)
 }
 
 // NewWorker creates a new worker.
@@ -184,6 +185,7 @@ func NewWorkerWithDeps(
 		failureWindow:      defaultFailureWindow,
 		failureBackoff:     defaultFailureBackoff,
 		failureBackoffMx:   defaultFailureBackoffMax,
+		permanentWindow:    defaultPermanentWindow,
 		cfg:                cfg,
 		ytdlpClient:        ytdlpClient,
 		manifestParser:     manifestParser,
@@ -300,7 +302,7 @@ func (w *Worker) waitingMode(ctx context.Context) error {
 			if ctx.Err() != nil {
 				return nil
 			}
-			wait, fatal := failures.record(err, w.failureWindow, w.failureBackoff, w.failureBackoffMx)
+			wait, fatal := failures.record(err, w.failureWindow, w.failureBackoff, w.failureBackoffMx, w.permanentGiveUpAt)
 			if fatal != nil {
 				log.Error("giving up waiting for stream", zap.Error(fatal))
 				return fatal

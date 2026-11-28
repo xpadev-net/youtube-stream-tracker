@@ -153,9 +153,41 @@ var permanentErrorMarkers = []string{
 	"account associated with this video has been terminated",
 	"video is no longer available",
 	"this video does not exist",
+}
+
+// invalidURLErrorMarkers indicate that the URL itself is malformed or not
+// supported. Unlike the markers above these never resolve with time, so they
+// are reported as ErrInvalidURL and callers may give up quickly.
+var invalidURLErrorMarkers = []string{
 	"incomplete youtube id",
 	"is not a valid url",
 	"unsupported url",
+}
+
+// ErrInvalidURL marks a yt-dlp failure caused by a malformed or unsupported
+// URL. Such errors are also ErrPermanent.
+var ErrInvalidURL = errors.New("invalid stream url")
+
+// IsInvalidURLError reports whether err indicates a malformed/unsupported URL.
+func IsInvalidURLError(err error) bool {
+	return err != nil && errors.Is(err, ErrInvalidURL)
+}
+
+// permanentError builds the error for a permanent stderr, or nil if stderr is
+// not permanent.
+func permanentError(err error, stderr string) error {
+	lower := strings.ToLower(stderr)
+	for _, m := range invalidURLErrorMarkers {
+		if strings.Contains(lower, m) {
+			return fmt.Errorf("yt-dlp failed: %w: %w: %v (stderr: %s)", ErrInvalidURL, ErrPermanent, err, stderr)
+		}
+	}
+	for _, m := range permanentErrorMarkers {
+		if strings.Contains(lower, m) {
+			return fmt.Errorf("yt-dlp failed: %w: %v (stderr: %s)", ErrPermanent, err, stderr)
+		}
+	}
+	return nil
 }
 
 // IsPermanentError reports whether err (or the stderr text it carries)
@@ -165,16 +197,6 @@ func IsPermanentError(err error) bool {
 		return false
 	}
 	return errors.Is(err, ErrPermanent)
-}
-
-func isPermanentStderr(stderr string) bool {
-	lower := strings.ToLower(stderr)
-	for _, m := range permanentErrorMarkers {
-		if strings.Contains(lower, m) {
-			return true
-		}
-	}
-	return false
 }
 
 // GetStreamInfo retrieves stream information using yt-dlp.
@@ -194,8 +216,8 @@ func (c *Client) GetStreamInfo(ctx context.Context, streamURL string) (*StreamIn
 
 	stdout, stderr, err := c.run(ctx, c.ytdlpPath, args)
 	if err != nil {
-		if isPermanentStderr(stderr) {
-			return nil, fmt.Errorf("yt-dlp failed: %w: %v (stderr: %s)", ErrPermanent, err, stderr)
+		if perr := permanentError(err, stderr); perr != nil {
+			return nil, perr
 		}
 		return nil, fmt.Errorf("yt-dlp failed: %w (stderr: %s)", err, stderr)
 	}
@@ -236,8 +258,8 @@ func (c *Client) GetManifestURL(ctx context.Context, streamURL string) (string, 
 			return "", ctx.Err()
 		}
 		// A deleted/private video cannot be fixed by another extractor.
-		if isPermanentStderr(stderr) {
-			return "", fmt.Errorf("yt-dlp failed: %w: %v (stderr: %s)", ErrPermanent, err, stderr)
+		if perr := permanentError(err, stderr); perr != nil {
+			return "", perr
 		}
 		return c.getManifestURLWithStreamlink(ctx, streamURL)
 	}

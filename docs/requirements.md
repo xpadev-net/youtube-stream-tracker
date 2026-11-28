@@ -615,7 +615,7 @@ Workerは配信の状態に応じて以下の2つのモードで動作する。�
 | -------- | -------- | ---- |
 | 配信未開始 | yt-dlpが「Premieres in」「Scheduled for」等を返す | Waiting Modeでポーリング継続 |
 | ネットワークエラー | タイムアウト、DNS解決失敗等 | 指数バックオフでリトライ（5秒から最大2分間隔）。30分間成功なしが続いた場合は `monitor.error` を発火し `error` へ遷移してPod終了 |
-| 動画削除/非公開 | yt-dlpが「Video unavailable」「Private video」等（恒久エラー）を3回連続で返す | `monitor.error`を発火し `error` へ遷移してPod終了 |
+| 動画削除/非公開 | yt-dlpが「Video unavailable」「Private video」等（恒久エラー）を一定時間連続で返す（予約あり: `scheduled_start_time`+許容時間まで、予約なし: 5分。公開前の限定公開/非公開の予約配信を待つため）。URL不正系（unsupported url等）は3回連続で即時終了 | `monitor.error`を発火し `error` へ遷移してPod終了 |
 | 配信終了（アーカイブ） | `is_live=false` | `stream.ended`を発火しPod終了 |
 
 ### 7.3 配信開始遅延検出ロジック
