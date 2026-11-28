@@ -21,8 +21,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
@@ -42,6 +44,9 @@ var (
 	ErrMonitorNotFound  = errors.New("monitor not found")
 	ErrDuplicateMonitor = errors.New("duplicate monitor for stream URL")
 	ErrMonitorNotActive = errors.New("monitor is not in an active state")
+	// ErrMaxMonitors means creating another monitor would exceed
+	// CreateMonitorParams.MaxActive.
+	ErrMaxMonitors = errors.New("maximum number of active monitors reached")
 	// ErrMonitorNotPatchable means the monitor is active but already has a
 	// worker Pod whose env (WEBHOOK_URL/CONFIG_JSON) was fixed at creation, so
 	// a spec change would silently not take effect. Only "scheduled"
@@ -73,7 +78,26 @@ type Store struct {
 	dyn       dynamic.Interface
 	namespace string
 	informer  cache.SharedIndexInformer
+	// createMu serializes Create's limit/duplicate check + write + cache
+	// catch-up so concurrent POSTs in this process cannot both pass the
+	// check against the same (stale) cache snapshot. It does not protect
+	// against multiple gateway replicas; see docs.
+	createMu sync.Mutex
+	// pending holds monitors Create has written (id -> stream identity) but
+	// the cache has not yet shown with a phase. Guarded by createMu. They
+	// still count toward MaxActive and duplicate checks, so a delayed or
+	// timed-out cache catch-up cannot let the next Create slip through.
+	pending map[string]pendingCreate
 }
+
+type pendingCreate struct {
+	identity string
+	at       time.Time
+}
+
+// pendingTTL drops pending entries the cache never showed (e.g. deleted
+// before the watch delivered them) so they cannot block creates forever.
+const pendingTTL = time.Minute
 
 // NewStore creates a Store backed by dyn for StreamMonitor objects in the
 // given namespace. The returned Store is not usable for reads until Run has
@@ -146,29 +170,30 @@ func StreamURLHash(streamURL string) string {
 	return hex.EncodeToString(sum[:])[:16]
 }
 
-const canonicalWatchPrefix = "https://www.youtube.com/watch?v="
-
-// duplicateLookupHashes returns the hashes to check for an existing monitor of
-// streamURL: its own, plus (for a canonical watch URL) the http/https and
-// www/non-www spellings that pre-normalization monitors may have been stored
-// under.
-func duplicateLookupHashes(streamURL, hash string) []string {
-	hashes := []string{hash}
-	id, ok := strings.CutPrefix(streamURL, canonicalWatchPrefix)
-	if !ok {
-		return hashes
+// streamIdentity returns a key that is equal for every spelling of the same
+// YouTube watch URL (scheme, www/m/non-www host, extra query parameters), so
+// that monitors stored before the gateway normalized stream URLs still
+// count as duplicates. Anything that is not a YouTube watch URL is compared
+// verbatim.
+func streamIdentity(streamURL string) string {
+	u, err := url.Parse(streamURL)
+	if err != nil {
+		return streamURL
 	}
-	for _, scheme := range []string{"https", "http"} {
-		for _, host := range []string{"www.youtube.com", "youtube.com"} {
-			v := scheme + "://" + host + "/watch?v=" + id
-			if v == streamURL {
-				continue
+	switch strings.ToLower(u.Hostname()) {
+	case "youtube.com", "www.youtube.com", "m.youtube.com":
+		if u.Path == "/watch" {
+			if v := u.Query().Get("v"); v != "" {
+				return "youtube:" + v
 			}
-			hashes = append(hashes, StreamURLHash(v))
 		}
 	}
-	return hashes
+	return streamURL
 }
+
+// cacheCatchUpTimeout bounds how long Create waits for its own write to show
+// up in the informer cache.
+const cacheCatchUpTimeout = 5 * time.Second
 
 // CreateMonitorParams contains parameters for creating a monitor.
 type CreateMonitorParams struct {
@@ -178,6 +203,10 @@ type CreateMonitorParams struct {
 	Config       model.MonitorConfig
 	Metadata     json.RawMessage
 	InitialPhase model.MonitorStatus
+	// MaxActive, if > 0, is the maximum number of active monitors
+	// (including scheduled reservations); Create returns ErrMaxMonitors
+	// instead of exceeding it.
+	MaxActive int
 }
 
 // Create creates a new StreamMonitor object for the given parameters,
@@ -187,22 +216,25 @@ type CreateMonitorParams struct {
 func (s *Store) Create(ctx context.Context, p CreateMonitorParams) (*model.Monitor, error) {
 	hash := StreamURLHash(p.StreamURL)
 
-	// Monitors created before the gateway normalized stream URLs may be stored
-	// under a scheme/www variant of the canonical URL; check those hashes too.
-	for _, h := range duplicateLookupHashes(p.StreamURL, hash) {
-		existing, err := s.informer.GetIndexer().ByIndex(indexStreamURLHash, h)
-		if err != nil {
-			return nil, fmt.Errorf("check duplicate stream URL: %w", err)
-		}
-		for _, obj := range existing {
-			u, ok := obj.(*unstructured.Unstructured)
-			if !ok {
-				continue
-			}
-			phase, found, _ := unstructured.NestedString(u.Object, "status", "phase")
-			if found && model.MonitorStatus(phase).IsActive() {
-				return nil, ErrDuplicateMonitor
-			}
+	// Serialize check-then-create within this process, and do not release
+	// the lock until the cache has observed the new object (see below), so
+	// the next Create's check sees it.
+	s.createMu.Lock()
+	defer s.createMu.Unlock()
+
+	// One cache snapshot (not per-phase lookups, which could miss a monitor
+	// moving between phases mid-check), merged with not-yet-visible creations.
+	active := s.activeIdentitiesLocked()
+	if p.MaxActive > 0 && len(active) >= p.MaxActive {
+		return nil, ErrMaxMonitors
+	}
+	// Compare by identity rather than hash: monitors created before URL
+	// normalization may be stored with a different scheme/host or extra query
+	// parameters.
+	wantIdentity := streamIdentity(p.StreamURL)
+	for _, ident := range active {
+		if ident == wantIdentity {
+			return nil, ErrDuplicateMonitor
 		}
 	}
 
@@ -261,11 +293,78 @@ func (s *Store) Create(ctx context.Context, p CreateMonitorParams) (*model.Monit
 		return nil, fmt.Errorf("set initial status: %w", err)
 	}
 
+	// Wait until the informer cache reflects the new object (with its
+	// phase) before releasing createMu, so a following Create cannot miss it.
+	if s.pending == nil {
+		s.pending = map[string]pendingCreate{}
+	}
+	s.pending[p.ID] = pendingCreate{identity: streamIdentity(p.StreamURL), at: time.Now()}
+	s.waitForCache(ctx, p.ID)
+
 	result, err := fromUnstructured(updated)
 	if err != nil {
 		return nil, fmt.Errorf("convert from unstructured: %w", err)
 	}
 	return toMonitor(result), nil
+}
+
+// activeIdentitiesLocked returns id -> stream identity for every active
+// monitor in one cache snapshot plus pending creations the cache has not
+// shown yet, dropping pending entries the cache now reflects. Callers hold
+// createMu.
+func (s *Store) activeIdentitiesLocked() map[string]string {
+	out := map[string]string{}
+	seen := map[string]bool{}
+	for _, obj := range s.informer.GetIndexer().List() {
+		u, ok := obj.(*unstructured.Unstructured)
+		if !ok {
+			continue
+		}
+		phase, _, _ := unstructured.NestedString(u.Object, "status", "phase")
+		if phase == "" {
+			continue
+		}
+		seen[u.GetName()] = true
+		if model.MonitorStatus(phase).IsActive() {
+			su, _, _ := unstructured.NestedString(u.Object, "spec", "streamURL")
+			out[u.GetName()] = streamIdentity(su)
+		}
+	}
+	for id, pc := range s.pending {
+		if seen[id] || time.Since(pc.at) > pendingTTL {
+			delete(s.pending, id)
+			continue
+		}
+		out[id] = pc.identity
+	}
+	return out
+}
+
+// waitForCache (called with createMu held) blocks (bounded) until the cache holds id with a non-empty
+// phase. Timing out is not an error: the object exists, we merely could not
+// confirm the cache caught up.
+func (s *Store) waitForCache(ctx context.Context, id string) {
+	deadline := time.NewTimer(cacheCatchUpTimeout)
+	defer deadline.Stop()
+	tick := time.NewTicker(5 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		if obj, ok, _ := s.informer.GetIndexer().GetByKey(s.namespace + "/" + id); ok {
+			if u, isU := obj.(*unstructured.Unstructured); isU {
+				if ph, _, _ := unstructured.NestedString(u.Object, "status", "phase"); ph != "" {
+					delete(s.pending, id) // caller holds createMu
+					return
+				}
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-deadline.C:
+			return
+		case <-tick.C:
+		}
+	}
 }
 
 // StreamMonitorSpecFromConfig builds a StreamMonitorSpec from the given
@@ -506,6 +605,108 @@ func (s *Store) ReportPhase(ctx context.Context, id string, next model.MonitorSt
 		return "", fmt.Errorf("report phase: %w", err)
 	}
 	return next, nil
+}
+
+// StatsReport carries the status fields a worker report may set. Nil/empty
+// fields are left unchanged on the live object.
+type StatsReport struct {
+	StreamStatus   model.StreamStatus
+	VideoHealth    model.HealthStatus
+	AudioHealth    model.HealthStatus
+	TotalSegments  *int
+	BlackoutEvents *int
+	SilenceEvents  *int
+	// LastCheckAt, if non-nil, is written to status.lastCheckAt.
+	LastCheckAt *time.Time
+}
+
+// ReportStatus applies a worker status report in one live read and one
+// conditional write: the phase check (see PhaseReportAllowed) and the
+// overwrite of only the provided stats fields happen against the same object
+// version, so counters can neither be rolled back from a stale cache nor
+// diverge from the phase write. On rejection nothing is written.
+func (s *Store) ReportStatus(ctx context.Context, id string, next model.MonitorStatus, r StatsReport) (model.MonitorStatus, error) {
+	var blocking model.MonitorStatus
+	err := retry.RetryOnConflict(retry.DefaultBackoff, func() error {
+		live, err := s.getLive(ctx, id)
+		if err != nil {
+			return err
+		}
+		phase, _, err := unstructured.NestedString(live.Object, "status", "phase")
+		if err != nil {
+			return fmt.Errorf("read current phase: %w", err)
+		}
+		cur := model.MonitorStatus(phase)
+		if !PhaseReportAllowed(cur, next) {
+			blocking = cur
+			return ErrPhaseRejected
+		}
+		if cur != next {
+			if err := setPhase(live.Object, next, time.Now()); err != nil {
+				return err
+			}
+		}
+		if err := applyStatsReport(live.Object, r); err != nil {
+			return err
+		}
+		_, err = s.dyn.Resource(v1alpha1.GVR).Namespace(s.namespace).UpdateStatus(ctx, live, metav1.UpdateOptions{})
+		return err
+	})
+	if err != nil {
+		if errors.Is(err, ErrPhaseRejected) {
+			return blocking, ErrPhaseRejected
+		}
+		if errors.Is(err, ErrMonitorNotFound) || k8serrors.IsNotFound(err) {
+			return "", ErrMonitorNotFound
+		}
+		return "", fmt.Errorf("report status: %w", err)
+	}
+	return next, nil
+}
+
+func applyStatsReport(obj map[string]interface{}, r StatsReport) error {
+	set := func(v interface{}, field string) error {
+		if err := unstructured.SetNestedField(obj, v, "status", field); err != nil {
+			return fmt.Errorf("set %s: %w", field, err)
+		}
+		return nil
+	}
+	if r.TotalSegments != nil {
+		if err := set(int64(*r.TotalSegments), "totalSegments"); err != nil {
+			return err
+		}
+	}
+	if r.BlackoutEvents != nil {
+		if err := set(int64(*r.BlackoutEvents), "blackoutEvents"); err != nil {
+			return err
+		}
+	}
+	if r.SilenceEvents != nil {
+		if err := set(int64(*r.SilenceEvents), "silenceEvents"); err != nil {
+			return err
+		}
+	}
+	if r.VideoHealth != "" {
+		if err := set(string(r.VideoHealth), "videoHealth"); err != nil {
+			return err
+		}
+	}
+	if r.AudioHealth != "" {
+		if err := set(string(r.AudioHealth), "audioHealth"); err != nil {
+			return err
+		}
+	}
+	if r.StreamStatus != "" {
+		if err := set(string(r.StreamStatus), "streamStatus"); err != nil {
+			return err
+		}
+	}
+	if r.LastCheckAt != nil {
+		if err := set(r.LastCheckAt.UTC().Format(time.RFC3339), "lastCheckAt"); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // UpdateStatus unconditionally sets status.phase for the given monitor.
