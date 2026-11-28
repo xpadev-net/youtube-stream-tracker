@@ -73,6 +73,8 @@ wait_status() { # id timeout want-regex
 pod_of() { kubectl get pods -n "$NS" -l "app=stream-monitor,monitor-id=$1" -o jsonpath='{.items[0].metadata.name}' 2>/dev/null; }
 
 STREAM=https://www.youtube.com/watch?v=jfKfPfyJRdk
+STREAM_FAR=https://www.youtube.com/watch?v=aaaaaaaaaaa
+STREAM_NEAR=https://www.youtube.com/watch?v=bbbbbbbbbbb
 CALLBACK=https://example.com/e2e-hook
 
 # --- 1. immediate monitor -------------------------------------------------
@@ -110,7 +112,7 @@ restarts=$(kubectl get pod -n "$NS" "$POD" -o jsonpath='{.status.containerStatus
 # --- 2. reservation far in the future: no Pod yet -------------------------
 log "creating far-future reservation"
 far=$(date -u -d '+3 hours' +%Y-%m-%dT%H:%M:%SZ)
-resp=$(api POST /api/v1/monitors "$(jq -nc --arg s "$STREAM" --arg c "$CALLBACK" --arg t "$far" '{stream_url:$s,callback_url:$c,config:{scheduled_start_time:$t}}')")
+resp=$(api POST /api/v1/monitors "$(jq -nc --arg s "$STREAM_FAR" --arg c "$CALLBACK" --arg t "$far" '{stream_url:$s,callback_url:$c,config:{scheduled_start_time:$t}}')")
 echo "$resp" | tee "$ART/create-reservation-far.json"
 RID=$(echo "$resp" | jq -r .monitor_id)
 [ -n "$RID" ] && [ "$RID" != null ] || fail "create reservation failed"
@@ -121,7 +123,7 @@ sleep 10
 # --- 3. reservation inside lead time: Pod gets created --------------------
 log "creating near reservation (inside lead time)"
 near=$(date -u -d '+5 minutes' +%Y-%m-%dT%H:%M:%SZ)
-resp=$(api POST /api/v1/monitors "$(jq -nc --arg s "$STREAM" --arg c "$CALLBACK" --arg t "$near" '{stream_url:$s,callback_url:$c,config:{scheduled_start_time:$t}}')")
+resp=$(api POST /api/v1/monitors "$(jq -nc --arg s "$STREAM_NEAR" --arg c "$CALLBACK" --arg t "$near" '{stream_url:$s,callback_url:$c,config:{scheduled_start_time:$t}}')")
 echo "$resp" | tee "$ART/create-reservation-near.json"
 NID=$(echo "$resp" | jq -r .monitor_id)
 [ -n "$NID" ] && [ "$NID" != null ] || fail "create near reservation failed"
