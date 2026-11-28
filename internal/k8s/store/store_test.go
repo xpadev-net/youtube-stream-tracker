@@ -782,6 +782,63 @@ func TestTerminalGC(t *testing.T) {
 	}
 }
 
+func TestStampMissingTerminalTransitionTimes(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+
+	for _, id := range []string{"legacy", "dated", "live"} {
+		createInPhase(t, s, id, model.StatusInitializing, model.DefaultMonitorConfig())
+	}
+	setPhaseAt(t, s, "legacy", model.StatusCompleted, "")
+	dated := now.Add(-48 * time.Hour).Format(time.RFC3339)
+	setPhaseAt(t, s, "dated", model.StatusStopped, dated)
+	setPhaseAt(t, s, "live", model.StatusMonitoring, "")
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		n, err := s.StampMissingTerminalTransitionTimes(ctx, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("stamped = %d, want 1", n)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	get := func(id string) string {
+		live, err := s.getLive(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		v, _, _ := unstructured.NestedString(live.Object, "status", "phaseTransitionTime")
+		return v
+	}
+	if got := get("legacy"); got != now.Format(time.RFC3339) {
+		t.Errorf("legacy stamp = %q, want now", got)
+	}
+	if got := get("dated"); got != dated {
+		t.Errorf("dated changed to %q", got)
+	}
+	if got := get("live"); got != "" {
+		t.Errorf("non-terminal monitor stamped: %q", got)
+	}
+	// Stamped monitor is not yet expired, and a second pass is a no-op.
+	if n, err := s.StampMissingTerminalTransitionTimes(ctx, now.Add(time.Hour)); err != nil || n != 0 {
+		t.Errorf("second pass: n=%d err=%v", n, err)
+	}
+	if ok, err := s.DeleteTerminalIfOlderThan(ctx, "legacy", now.Add(-24*time.Hour)); ok || err != nil {
+		t.Errorf("legacy deleted early: ok=%v err=%v", ok, err)
+	}
+	if ok, err := s.DeleteTerminalIfOlderThan(ctx, "legacy", now.Add(time.Minute)); !ok || err != nil {
+		t.Errorf("legacy not deleted after retention: ok=%v err=%v", ok, err)
+	}
+}
+
 // optsCapturingDyn records the DeleteOptions passed to Delete (the fake
 // dynamic client drops them) and optionally fails the call.
 type optsCapturingDyn struct {

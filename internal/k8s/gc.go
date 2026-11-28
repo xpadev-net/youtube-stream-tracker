@@ -13,6 +13,7 @@ import (
 // gcStore is the subset of *store.Store the TerminalCollector needs.
 type gcStore interface {
 	ListTerminalOlderThan(ctx context.Context, cutoff time.Time) ([]*model.Monitor, error)
+	StampMissingTerminalTransitionTimes(ctx context.Context, now time.Time) (int, error)
 	DeleteTerminalIfOlderThan(ctx context.Context, id string, cutoff time.Time) (bool, error)
 }
 
@@ -24,8 +25,10 @@ const gcMaxInterval = 10 * time.Minute
 
 // TerminalCollector deletes StreamMonitor objects that have been in a
 // terminal phase (completed/stopped/error) for longer than the retention
-// period, so the informer cache and List do not grow without bound. Monitors
-// with no status.phaseTransitionTime are never deleted.
+// period, so the informer cache and List do not grow without bound. Terminal
+// monitors with no status.phaseTransitionTime (written by an older gateway)
+// are stamped with the current time on first sighting and collected once
+// retention has elapsed from then.
 type TerminalCollector struct {
 	store     gcStore
 	retention time.Duration
@@ -72,7 +75,13 @@ func (c *TerminalCollector) RunPeriodic(ctx context.Context, interval time.Durat
 // tick deletes every expired terminal monitor. Each delete re-checks phase and
 // age on a live read and carries UID/resourceVersion preconditions.
 func (c *TerminalCollector) tick(ctx context.Context) {
-	cutoff := c.now().Add(-c.retention)
+	now := c.now()
+	if n, err := c.store.StampMissingTerminalTransitionTimes(ctx, now); err != nil {
+		log.Error("terminal GC: failed to stamp legacy monitors", zap.Error(err))
+	} else if n > 0 {
+		log.Info("terminal GC: stamped legacy terminal monitors", zap.Int("count", n))
+	}
+	cutoff := now.Add(-c.retention)
 	expired, err := c.store.ListTerminalOlderThan(ctx, cutoff)
 	if err != nil {
 		log.Error("terminal GC: failed to list monitors", zap.Error(err))

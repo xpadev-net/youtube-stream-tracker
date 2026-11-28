@@ -2,7 +2,11 @@
 
 # Gateway configuration
 gateway:
+  # Keep at 1. Monitor-limit and duplicate-stream checks at creation time use
+  # an in-process lock, so replicas > 1 can race past them. helm fails for
+  # replicaCount > 1 unless acknowledgeMultiReplicaRaces is true.
   replicaCount: 1
+  acknowledgeMultiReplicaRaces: false
   image:
     repository: stream-monitor-gateway
     tag: latest
