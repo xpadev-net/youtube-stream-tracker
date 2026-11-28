@@ -407,34 +407,51 @@ func (s *Store) UpdateStatus(ctx context.Context, id string, status model.Monito
 // matching the semantics the old `UPDATE ... WHERE status = $x` SQL gave
 // internal/k8s/reconcile.go and internal/k8s/watcher.go.
 func (s *Store) UpdateStatusWithCondition(ctx context.Context, id string, current, next model.MonitorStatus) (bool, error) {
+	_, ok, err := s.TransitionStatus(ctx, id, current, next)
+	return ok, err
+}
+
+// TransitionStatus is UpdateStatusWithCondition, but on success it also
+// returns the monitor as written by that same live update. Callers that act
+// on the monitor's spec right after winning the transition (e.g. creating a
+// Pod when promoting a reservation) must use this instead of a cached copy:
+// the object's resourceVersion was checked by the write, so the returned
+// spec cannot be stale. Returns (nil, false, nil) when the transition did
+// not happen.
+func (s *Store) TransitionStatus(ctx context.Context, id string, current, next model.MonitorStatus) (*model.Monitor, bool, error) {
 	live, err := s.getLive(ctx, id)
 	if err != nil {
 		if errors.Is(err, ErrMonitorNotFound) {
-			return false, nil
+			return nil, false, nil
 		}
-		return false, err
+		return nil, false, err
 	}
 
 	phase, found, err := unstructured.NestedString(live.Object, "status", "phase")
 	if err != nil {
-		return false, fmt.Errorf("read current phase: %w", err)
+		return nil, false, fmt.Errorf("read current phase: %w", err)
 	}
 	if !found || model.MonitorStatus(phase) != current {
-		return false, nil
+		return nil, false, nil
 	}
 
 	if err := unstructured.SetNestedField(live.Object, string(next), "status", "phase"); err != nil {
-		return false, fmt.Errorf("set phase: %w", err)
+		return nil, false, fmt.Errorf("set phase: %w", err)
 	}
 
-	if _, err := s.dyn.Resource(v1alpha1.GVR).Namespace(s.namespace).UpdateStatus(ctx, live, metav1.UpdateOptions{}); err != nil {
+	updated, err := s.dyn.Resource(v1alpha1.GVR).Namespace(s.namespace).UpdateStatus(ctx, live, metav1.UpdateOptions{})
+	if err != nil {
 		if k8serrors.IsConflict(err) || k8serrors.IsNotFound(err) {
-			return false, nil
+			return nil, false, nil
 		}
-		return false, fmt.Errorf("update status: %w", err)
+		return nil, false, fmt.Errorf("update status: %w", err)
 	}
 
-	return true, nil
+	sm, err := fromUnstructured(updated)
+	if err != nil {
+		return nil, false, fmt.Errorf("convert from unstructured: %w", err)
+	}
+	return toMonitor(sm), true, nil
 }
 
 // UpdatePodName sets status.podName for the given monitor, retrying on a
