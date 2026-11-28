@@ -139,14 +139,33 @@ func (r *racyStore) UpdateStatusWithCondition(ctx context.Context, id string, cu
 	return r.fakeScheduleStore.UpdateStatusWithCondition(ctx, id, cur, next)
 }
 
-func TestTickPodCreationFailureDoesNotStopOthers(t *testing.T) {
+func TestTickPodCreationFailureRevertsAndRetries(t *testing.T) {
 	now := time.Now()
 	near := now.Add(time.Minute)
 	st := newFakeScheduleStore(reservation("a", &near), reservation("b", &near))
 	pc := &fakePodCreator{err: errors.New("boom")}
-	newTestPromoter(st, pc, now).tick(context.Background())
+	sp := newTestPromoter(st, pc, now)
+	sp.tick(context.Background())
 
 	if len(pc.created) != 2 {
-		t.Fatalf("pod creation attempts = %v, want 2", pc.created)
+		t.Fatalf("pod creation attempts = %v, want 2 (one failure must not stop the other)", pc.created)
+	}
+	for _, id := range []string{"a", "b"} {
+		if st.phases[id] != model.StatusScheduled {
+			t.Fatalf("phase[%s] = %s, want scheduled after failed pod creation", id, st.phases[id])
+		}
+	}
+
+	// Failure clears: the next tick promotes both.
+	pc.err = nil
+	pc.created = nil
+	sp.tick(context.Background())
+	if len(pc.created) != 2 {
+		t.Fatalf("pods created on retry = %v, want 2", pc.created)
+	}
+	for _, id := range []string{"a", "b"} {
+		if st.phases[id] != model.StatusInitializing {
+			t.Fatalf("phase[%s] = %s, want initializing after retry", id, st.phases[id])
+		}
 	}
 }

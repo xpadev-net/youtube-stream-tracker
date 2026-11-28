@@ -22,7 +22,8 @@ Rollout note: until unit B ships, a reservation (start more than the lead time a
 
 ## Surprises & Discoveries
 
-(none yet — update this section as implementation proceeds)
+- Unit B: a failed `CreateMonitorPod` after the `scheduled → initializing` win would strand the reservation (the missing-Pod pass marks it `error`, and `ListScheduled` no longer returns it). The promoter now reverts the phase to `scheduled` on failure so the next tick retries.
+- Unit B: the promoter's tick interval is `min(ReconcileInterval, ScheduleLeadTime/2)` (and 1 minute when `RECONCILE_INTERVAL=0`) so a short lead time cannot fall between two ticks. This slightly refines the "reuse `ReconcileInterval`" decision.
 
 ## Decision Log
 

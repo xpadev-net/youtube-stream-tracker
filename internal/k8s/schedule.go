@@ -104,11 +104,16 @@ func (p *SchedulePromoter) tick(ctx context.Context) {
 			continue
 		}
 
-		// The phase is already initializing; if Pod creation fails here the
-		// reconciler's missing-Pod pass recreates it on its next run.
 		if err := p.reconciler.CreateMonitorPod(ctx, m, p.internalAPIKey, p.webhookSigningKey, p.secretsName, p.internalKeyName, p.signingKeyName); err != nil {
 			log.Error("schedule promoter: failed to create pod for promoted reservation",
 				zap.String("monitor_id", m.ID), zap.Error(err))
+			// Return the reservation to "scheduled" so the next tick retries.
+			// Otherwise it would sit in "initializing" with no Pod and the
+			// reconciler's missing-Pod pass would mark it "error".
+			if _, rerr := p.store.UpdateStatusWithCondition(ctx, m.ID, model.StatusInitializing, model.StatusScheduled); rerr != nil {
+				log.Error("schedule promoter: failed to revert promotion after pod creation failure",
+					zap.String("monitor_id", m.ID), zap.Error(rerr))
+			}
 			continue
 		}
 		log.Info("promoted reservation", zap.String("monitor_id", m.ID))
