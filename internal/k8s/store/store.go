@@ -208,7 +208,7 @@ func (s *Store) Create(ctx context.Context, p CreateMonitorParams) (*model.Monit
 	// present in the Create payload above — status can only be set
 	// afterward, through the status subresource. This second call is
 	// required, not optional.
-	if err := unstructured.SetNestedField(created.Object, string(p.InitialPhase), "status", "phase"); err != nil {
+	if err := setPhase(created.Object, p.InitialPhase, time.Now()); err != nil {
 		return nil, fmt.Errorf("set initial phase: %w", err)
 	}
 	updated, err := s.dyn.Resource(v1alpha1.GVR).Namespace(s.namespace).UpdateStatus(ctx, created, metav1.UpdateOptions{})
@@ -369,6 +369,111 @@ func (s *Store) List(ctx context.Context, p ListParams) ([]*model.Monitor, int, 
 	return monitors[start:end], total, nil
 }
 
+// setPhase sets status.phase on obj and, when the phase actually changes,
+// stamps status.phaseTransitionTime with now. Writing the same phase again
+// leaves the timestamp alone so it always means "when the monitor entered
+// this phase". Monitors written by an older gateway have no timestamp until
+// their next phase change; readers treat a missing value as "unknown".
+func setPhase(obj map[string]interface{}, next model.MonitorStatus, now time.Time) error {
+	prev, _, _ := unstructured.NestedString(obj, "status", "phase")
+	if err := unstructured.SetNestedField(obj, string(next), "status", "phase"); err != nil {
+		return fmt.Errorf("set phase: %w", err)
+	}
+	if prev == string(next) {
+		return nil
+	}
+	ts := now.UTC().Format(time.RFC3339)
+	if err := unstructured.SetNestedField(obj, ts, "status", "phaseTransitionTime"); err != nil {
+		return fmt.Errorf("set phaseTransitionTime: %w", err)
+	}
+	return nil
+}
+
+// ErrPhaseRejected is returned by ReportPhase when a worker-reported phase
+// would move the monitor out of a terminal phase or backwards.
+var ErrPhaseRejected = errors.New("phase report rejected")
+
+// phaseRank orders the non-terminal phases a worker moves through.
+func phaseRank(p model.MonitorStatus) int {
+	switch p {
+	case model.StatusScheduled:
+		return 0
+	case model.StatusInitializing:
+		return 1
+	case model.StatusWaiting:
+		return 2
+	case model.StatusMonitoring:
+		return 3
+	}
+	return -1
+}
+
+func isTerminalPhase(p model.MonitorStatus) bool {
+	return p == model.StatusCompleted || p == model.StatusStopped || p == model.StatusError
+}
+
+// PhaseReportAllowed reports whether a worker may report next while the
+// monitor is in current. Terminal phases are final (re-reporting the same
+// terminal phase is an idempotent no-op), a worker never reports "scheduled",
+// and the non-terminal phases only move forward.
+func PhaseReportAllowed(current, next model.MonitorStatus) bool {
+	if current == next {
+		return true
+	}
+	if isTerminalPhase(current) {
+		return false
+	}
+	if next == model.StatusScheduled {
+		return false
+	}
+	if isTerminalPhase(next) {
+		return true
+	}
+	return phaseRank(next) > phaseRank(current)
+}
+
+// ReportPhase applies a phase reported by a worker. Unlike UpdateStatus it is
+// conditional on the live phase (see PhaseReportAllowed), evaluated on the
+// same object version as the write, so a worker report can never overwrite a
+// "stopped" written by the gateway or regress the phase. It returns the live
+// phase that blocked the write together with ErrPhaseRejected when rejected.
+func (s *Store) ReportPhase(ctx context.Context, id string, next model.MonitorStatus) (model.MonitorStatus, error) {
+	var blocking model.MonitorStatus
+	err := retry.RetryOnConflict(retry.DefaultBackoff, func() error {
+		live, err := s.getLive(ctx, id)
+		if err != nil {
+			return err
+		}
+		phase, _, err := unstructured.NestedString(live.Object, "status", "phase")
+		if err != nil {
+			return fmt.Errorf("read current phase: %w", err)
+		}
+		cur := model.MonitorStatus(phase)
+		if !PhaseReportAllowed(cur, next) {
+			blocking = cur
+			return ErrPhaseRejected
+		}
+		if cur == next {
+			return nil
+		}
+		if err := setPhase(live.Object, next, time.Now()); err != nil {
+			return err
+		}
+		_, err = s.dyn.Resource(v1alpha1.GVR).Namespace(s.namespace).UpdateStatus(ctx, live, metav1.UpdateOptions{})
+		return err
+	})
+	if err != nil {
+		if errors.Is(err, ErrPhaseRejected) {
+			return blocking, ErrPhaseRejected
+		}
+		if errors.Is(err, ErrMonitorNotFound) || k8serrors.IsNotFound(err) {
+			return "", ErrMonitorNotFound
+		}
+		return "", fmt.Errorf("report phase: %w", err)
+	}
+	return next, nil
+}
+
 // UpdateStatus unconditionally sets status.phase for the given monitor.
 // The live object is re-read on every attempt so that a concurrent writer
 // (the worker's status callback, the reconciler, the pod watcher can all
@@ -382,8 +487,8 @@ func (s *Store) UpdateStatus(ctx context.Context, id string, status model.Monito
 		if err != nil {
 			return err
 		}
-		if err := unstructured.SetNestedField(live.Object, string(status), "status", "phase"); err != nil {
-			return fmt.Errorf("set phase: %w", err)
+		if err := setPhase(live.Object, status, time.Now()); err != nil {
+			return err
 		}
 		_, err = s.dyn.Resource(v1alpha1.GVR).Namespace(s.namespace).UpdateStatus(ctx, live, metav1.UpdateOptions{})
 		return err
@@ -419,6 +524,21 @@ func (s *Store) UpdateStatusWithCondition(ctx context.Context, id string, curren
 // spec cannot be stale. Returns (nil, false, nil) when the transition did
 // not happen.
 func (s *Store) TransitionStatus(ctx context.Context, id string, current, next model.MonitorStatus) (*model.Monitor, bool, error) {
+	return s.transitionStatus(ctx, id, current, next, 0)
+}
+
+// UpdateStatusIfOlderThan is UpdateStatusWithCondition with an extra
+// condition on the live object: status.phaseTransitionTime must be at least
+// minAge old. A monitor without the timestamp (written by an older gateway)
+// passes. Because the age is read from the same object version that is
+// written, a phase re-entered since the caller's snapshot (e.g. a promotion
+// retried after a revert) is never matched by a stale candidate.
+func (s *Store) UpdateStatusIfOlderThan(ctx context.Context, id string, current, next model.MonitorStatus, minAge time.Duration) (bool, error) {
+	_, ok, err := s.transitionStatus(ctx, id, current, next, minAge)
+	return ok, err
+}
+
+func (s *Store) transitionStatus(ctx context.Context, id string, current, next model.MonitorStatus, minAge time.Duration) (*model.Monitor, bool, error) {
 	live, err := s.getLive(ctx, id)
 	if err != nil {
 		if errors.Is(err, ErrMonitorNotFound) {
@@ -435,8 +555,16 @@ func (s *Store) TransitionStatus(ctx context.Context, id string, current, next m
 		return nil, false, nil
 	}
 
-	if err := unstructured.SetNestedField(live.Object, string(next), "status", "phase"); err != nil {
-		return nil, false, fmt.Errorf("set phase: %w", err)
+	if minAge > 0 {
+		if ts, found, _ := unstructured.NestedString(live.Object, "status", "phaseTransitionTime"); found {
+			if t, perr := time.Parse(time.RFC3339, ts); perr == nil && time.Since(t) < minAge {
+				return nil, false, nil
+			}
+		}
+	}
+
+	if err := setPhase(live.Object, next, time.Now()); err != nil {
+		return nil, false, err
 	}
 
 	updated, err := s.dyn.Resource(v1alpha1.GVR).Namespace(s.namespace).UpdateStatus(ctx, live, metav1.UpdateOptions{})
@@ -512,8 +640,15 @@ func (s *Store) StopExpiredReservation(ctx context.Context, id string, current m
 		return false, nil
 	}
 
-	if err := unstructured.SetNestedField(live.Object, string(model.StatusStopped), "status", "phase"); err != nil {
-		return false, fmt.Errorf("set phase: %w", err)
+	// A worker that has already observed the stream live is evidence the
+	// reservation was not abandoned, even if its "monitoring" claim never
+	// reached us (e.g. every retry failed).
+	if ss, _, _ := unstructured.NestedString(live.Object, "status", "streamStatus"); model.StreamStatus(ss) == model.StreamStatusLive {
+		return false, nil
+	}
+
+	if err := setPhase(live.Object, model.StatusStopped, now); err != nil {
+		return false, err
 	}
 	if _, err := s.dyn.Resource(v1alpha1.GVR).Namespace(s.namespace).UpdateStatus(ctx, live, metav1.UpdateOptions{}); err != nil {
 		if k8serrors.IsConflict(err) || k8serrors.IsNotFound(err) {

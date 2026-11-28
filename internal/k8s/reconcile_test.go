@@ -328,6 +328,7 @@ func createInitializingMonitor(t *testing.T, s *store.Store, id string) {
 func TestReconcileStartupMissingPodCreatedDuringGraceStaysActive(t *testing.T) {
 	r, s, cs := newReconcileFixture(t, true)
 	r.missingPodGrace = 300 * time.Millisecond
+	r.missingPodMinAge = 0
 	createInitializingMonitor(t, s, "racy")
 
 	// The first live Pod GET reports NotFound and signals a goroutine to
@@ -370,6 +371,7 @@ func TestReconcileStartupMissingPodCreatedDuringGraceStaysActive(t *testing.T) {
 func TestReconcileStartupMissingPodAfterGraceMarksError(t *testing.T) {
 	r, s, _ := newReconcileFixture(t, true)
 	r.missingPodGrace = 50 * time.Millisecond
+	r.missingPodMinAge = 0
 	createInitializingMonitor(t, s, "lost")
 
 	result, err := r.ReconcileStartup(context.Background())
@@ -393,5 +395,32 @@ func TestReconcileStartupMissingPodAfterGraceMarksError(t *testing.T) {
 	}
 	if got != model.StatusError {
 		t.Errorf("status = %s, want error", got)
+	}
+}
+
+// A monitor that entered its phase moments ago may still be waiting for its
+// Pod (slower than the grace, or created by another replica), so it must not
+// be marked as error.
+func TestReconcileStartupFreshPhaseMissingPodIsNotJudged(t *testing.T) {
+	r, s, _ := newReconcileFixture(t, true)
+	r.missingPodGrace = 10 * time.Millisecond
+	createInitializingMonitor(t, s, "fresh")
+
+	result, err := r.ReconcileStartup(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.MissingPods != 0 {
+		t.Errorf("MissingPods = %d, want 0 for a monitor younger than the min age", result.MissingPods)
+	}
+	m, err := s.GetByID(context.Background(), "fresh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.Status != model.StatusInitializing {
+		t.Errorf("status = %s, want initializing", m.Status)
+	}
+	if m.PhaseChangedAt == nil {
+		t.Error("PhaseChangedAt not set by Create")
 	}
 }

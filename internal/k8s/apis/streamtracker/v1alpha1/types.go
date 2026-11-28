@@ -67,6 +67,10 @@ type StreamMonitorStatus struct {
 	BlackoutEvents int                 `json:"blackoutEvents,omitempty"`
 	SilenceEvents  int                 `json:"silenceEvents,omitempty"`
 	LastCheckAt    *metav1.Time        `json:"lastCheckAt,omitempty"`
+	// PhaseTransitionTime is when status.phase last changed. It is absent on
+	// objects written before the field existed; readers must treat a missing
+	// value as "unknown", never as "long ago" or "just now".
+	PhaseTransitionTime *metav1.Time `json:"phaseTransitionTime,omitempty"`
 }
 
 // StreamMonitor is one monitored YouTube livestream, represented as a

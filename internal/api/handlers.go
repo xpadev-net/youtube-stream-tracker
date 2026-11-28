@@ -503,9 +503,18 @@ func (h *Handler) UpdateMonitorStatus(c *gin.Context) {
 	}
 
 	// Update monitor status
-	if err := h.repo.UpdateStatus(c.Request.Context(), monitorID, status); err != nil {
+	// The write is conditional on the live phase: terminal phases (notably
+	// "stopped", which the gateway itself writes when a reservation expires)
+	// are final and phases never move backwards, so a late worker report
+	// cannot overwrite the gateway's decision. Stats are not written either
+	// for a rejected report.
+	if _, err := h.repo.ReportPhase(c.Request.Context(), monitorID, status); err != nil {
 		if errors.Is(err, store.ErrMonitorNotFound) {
 			httpapi.RespondNotFound(c, "Monitor not found")
+			return
+		}
+		if errors.Is(err, store.ErrPhaseRejected) {
+			httpapi.RespondConflict(c, httpapi.ErrCodePhaseRejected, "Status report rejected: monitor is already in a later or terminal phase")
 			return
 		}
 		log.Error("failed to update monitor status", zap.Error(err))

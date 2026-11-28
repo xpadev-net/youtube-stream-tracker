@@ -1017,3 +1017,36 @@ func TestWaitingModeClaimsMonitoringBeforeStreamStarted(t *testing.T) {
 		}
 	}
 }
+
+type rejectingCallback struct {
+	spyCallbackClient
+	calls int
+	last  *StatusUpdate
+}
+
+func (r *rejectingCallback) ReportStatus(ctx context.Context, monitorID string, status model.MonitorStatus, update *StatusUpdate) error {
+	r.calls++
+	r.last = update
+	return ErrPhaseRejected
+}
+
+// A 409 from the gateway means the monitor is already finished: the claim
+// must not be retried and the worker must shut down.
+func TestClaimMonitoringStopsOnPhaseRejected(t *testing.T) {
+	cb := &rejectingCallback{}
+	w := newTestWorkerForDetection(&captureWebhookSender{})
+	w.callbackClient = cb
+	w.shutdownCh = make(chan struct{})
+
+	w.claimMonitoring(context.Background())
+
+	if cb.calls != 1 {
+		t.Errorf("ReportStatus calls = %d, want 1 (no retry after rejection)", cb.calls)
+	}
+	if !w.isShutdownRequested() {
+		t.Error("worker did not shut down after rejection")
+	}
+	if cb.last == nil || cb.last.StreamStatus != string(model.StreamStatusLive) {
+		t.Errorf("claim must carry stream_status=live, got %+v", cb.last)
+	}
+}

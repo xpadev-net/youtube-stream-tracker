@@ -84,3 +84,4 @@ spec:
                 blackoutEvents: {type: integer}
                 silenceEvents: {type: integer}
                 lastCheckAt: {type: string, format: date-time}
+                phaseTransitionTime: {type: string, format: date-time}

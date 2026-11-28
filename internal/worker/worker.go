@@ -3,6 +3,7 @@ package worker
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -343,9 +344,16 @@ func (w *Worker) waitingMode(ctx context.Context) error {
 // proceeds (monitoringMode reports the phase again).
 func (w *Worker) claimMonitoring(ctx context.Context) {
 	const attempts = 3
+	// Carrying stream_status=live gives the gateway evidence that the stream
+	// started even if it never records the phase, so its abandoned-reservation
+	// stop leaves this monitor alone.
+	live := &StatusUpdate{StreamStatus: string(model.StreamStatusLive)}
 	for i := 0; i < attempts; i++ {
-		err := w.callbackClient.ReportStatus(ctx, w.cfg.MonitorID, model.StatusMonitoring, nil)
+		err := w.callbackClient.ReportStatus(ctx, w.cfg.MonitorID, model.StatusMonitoring, live)
 		if err == nil {
+			return
+		}
+		if w.handlePhaseRejected(err) {
 			return
 		}
 		log.Warn("failed to claim monitoring phase", zap.Int("attempt", i+1), zap.Error(err))
@@ -848,8 +856,24 @@ func (w *Worker) checkLiveStatus(ctx context.Context) error {
 // reportStatus reports the current status to the gateway.
 func (w *Worker) reportStatus(ctx context.Context, status model.MonitorStatus, stats *StatusUpdate) {
 	if err := w.callbackClient.ReportStatus(ctx, w.cfg.MonitorID, status, stats); err != nil {
+		if w.handlePhaseRejected(err) {
+			return
+		}
 		log.Warn("failed to report status to gateway", zap.Error(err))
 	}
+}
+
+// handlePhaseRejected reports whether err is the gateway refusing a status
+// report because the monitor is already terminal (e.g. the gateway stopped an
+// expired reservation). The gateway's decision is final, so the worker stops
+// instead of carrying on with a monitor that no longer exists in practice.
+func (w *Worker) handlePhaseRejected(err error) bool {
+	if !errors.Is(err, ErrPhaseRejected) {
+		return false
+	}
+	log.Warn("gateway rejected status report; monitor is already finished, shutting down")
+	w.requestShutdown()
+	return true
 }
 
 // reportStatusUpdate reports statistics update to the gateway.
@@ -866,6 +890,9 @@ func (w *Worker) reportStatusUpdate(ctx context.Context) {
 	w.mu.Unlock()
 
 	if err := w.callbackClient.ReportStatus(ctx, w.cfg.MonitorID, model.StatusMonitoring, stats); err != nil {
+		if w.handlePhaseRejected(err) {
+			return
+		}
 		log.Warn("failed to report status update", zap.Error(err))
 	}
 }

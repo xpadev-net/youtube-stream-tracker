@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
@@ -402,5 +403,130 @@ func TestIsActiveLive(t *testing.T) {
 	}
 	if ok, err := s.IsActiveLive(ctx, "live-1"); err != nil || ok {
 		t.Fatalf("stopped: got (%v, %v), want (false, nil)", ok, err)
+	}
+}
+
+func TestPhaseReportAllowed(t *testing.T) {
+	tests := []struct {
+		cur, next model.MonitorStatus
+		want      bool
+	}{
+		{model.StatusInitializing, model.StatusWaiting, true},
+		{model.StatusWaiting, model.StatusMonitoring, true},
+		{model.StatusMonitoring, model.StatusMonitoring, true},
+		{model.StatusMonitoring, model.StatusWaiting, false},
+		{model.StatusMonitoring, model.StatusCompleted, true},
+		{model.StatusWaiting, model.StatusError, true},
+		{model.StatusStopped, model.StatusMonitoring, false},
+		{model.StatusStopped, model.StatusError, false},
+		{model.StatusStopped, model.StatusStopped, true},
+		{model.StatusCompleted, model.StatusMonitoring, false},
+		{model.StatusError, model.StatusCompleted, false},
+		{model.StatusScheduled, model.StatusMonitoring, true},
+		{model.StatusWaiting, model.StatusScheduled, false},
+	}
+	for _, tt := range tests {
+		if got := PhaseReportAllowed(tt.cur, tt.next); got != tt.want {
+			t.Errorf("PhaseReportAllowed(%s,%s)=%v want %v", tt.cur, tt.next, got, tt.want)
+		}
+	}
+}
+
+func createInPhase(t *testing.T, s *Store, id string, phase model.MonitorStatus, cfg model.MonitorConfig) {
+	t.Helper()
+	if _, err := s.Create(context.Background(), CreateMonitorParams{
+		ID: id, StreamURL: "https://www.youtube.com/watch?v=" + id, CallbackURL: "https://example.com/cb",
+		Config: cfg, InitialPhase: phase,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	waitForStatus(t, s, id, phase)
+}
+
+// A worker report arriving after the gateway stopped an expired reservation
+// must not overwrite "stopped".
+func TestReportPhaseCannotOverwriteStopped(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	createInPhase(t, s, "rp1", model.StatusWaiting, model.DefaultMonitorConfig())
+
+	if cur, err := s.ReportPhase(ctx, "rp1", model.StatusMonitoring); err != nil || cur != model.StatusMonitoring {
+		t.Fatalf("forward report: cur=%s err=%v", cur, err)
+	}
+	if ok, err := s.UpdateStatusWithCondition(ctx, "rp1", model.StatusMonitoring, model.StatusStopped); err != nil || !ok {
+		t.Fatalf("stop: ok=%v err=%v", ok, err)
+	}
+	cur, err := s.ReportPhase(ctx, "rp1", model.StatusMonitoring)
+	if !errors.Is(err, ErrPhaseRejected) || cur != model.StatusStopped {
+		t.Fatalf("late report: cur=%s err=%v, want rejected by stopped", cur, err)
+	}
+	waitForStatus(t, s, "rp1", model.StatusStopped)
+	if _, err := s.ReportPhase(ctx, "missing", model.StatusMonitoring); !errors.Is(err, ErrMonitorNotFound) {
+		t.Errorf("missing monitor err = %v", err)
+	}
+}
+
+func TestPhaseTransitionTimeOnlyChangesWithPhase(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	createInPhase(t, s, "pt1", model.StatusInitializing, model.DefaultMonitorConfig())
+	m, _ := s.GetByID(ctx, "pt1")
+	if m.PhaseChangedAt == nil {
+		t.Fatal("PhaseChangedAt not set on create")
+	}
+	first := *m.PhaseChangedAt
+
+	time.Sleep(1100 * time.Millisecond) // timestamps have 1s resolution
+	if _, err := s.ReportPhase(ctx, "pt1", model.StatusInitializing); err != nil {
+		t.Fatal(err)
+	}
+	live, _ := s.getLive(ctx, "pt1")
+	ts, _, _ := unstructured.NestedString(live.Object, "status", "phaseTransitionTime")
+	if ts != first.UTC().Format(time.RFC3339) {
+		t.Errorf("same-phase report changed timestamp: %s vs %s", ts, first.UTC().Format(time.RFC3339))
+	}
+	if _, err := s.ReportPhase(ctx, "pt1", model.StatusWaiting); err != nil {
+		t.Fatal(err)
+	}
+	live, _ = s.getLive(ctx, "pt1")
+	ts2, _, _ := unstructured.NestedString(live.Object, "status", "phaseTransitionTime")
+	if ts2 == ts {
+		t.Error("phase change did not update phaseTransitionTime")
+	}
+}
+
+// Evidence from the worker that the stream is live blocks the abandoned
+// stop even if the phase never reached "monitoring".
+func TestStopExpiredReservationSkipsLiveStream(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	cfg := model.DefaultMonitorConfig()
+	end := time.Now().Add(-time.Hour)
+	cfg.ScheduledEndTime = &end
+	createInPhase(t, s, "live1", model.StatusWaiting, cfg)
+
+	if err := s.UpdateStats(ctx, &model.MonitorStats{MonitorID: "live1", StreamStatus: model.StreamStatusLive}); err != nil {
+		t.Fatal(err)
+	}
+	ok, err := s.StopExpiredReservation(ctx, "live1", model.StatusWaiting, time.Now(), time.Minute)
+	if err != nil || ok {
+		t.Fatalf("stop of live stream: ok=%v err=%v, want skipped", ok, err)
+	}
+}
+
+// The age condition is evaluated on the live object, so a phase re-entered
+// after the caller's snapshot is not matched by a stale candidate.
+func TestUpdateStatusIfOlderThanUsesLiveTimestamp(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	createInPhase(t, s, "age1", model.StatusInitializing, model.DefaultMonitorConfig())
+
+	ok, err := s.UpdateStatusIfOlderThan(ctx, "age1", model.StatusInitializing, model.StatusError, time.Hour)
+	if err != nil || ok {
+		t.Fatalf("fresh phase: ok=%v err=%v, want skipped", ok, err)
+	}
+	ok, err = s.UpdateStatusIfOlderThan(ctx, "age1", model.StatusInitializing, model.StatusError, 0)
+	if err != nil || !ok {
+		t.Fatalf("no min age: ok=%v err=%v, want applied", ok, err)
 	}
 }
