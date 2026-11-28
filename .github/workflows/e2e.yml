@@ -1,0 +1,107 @@
+name: E2E (kind)
+
+# Separate from ci.yml so the regular CI stays fast. Runs on PRs touching
+# anything that affects the cluster runtime, on master, nightly and on demand.
+on:
+  pull_request:
+    paths:
+      - "helm/**"
+      - "Dockerfile.*"
+      - "internal/k8s/**"
+      - "cmd/**"
+      - "test/e2e/**"
+      - ".github/workflows/e2e.yml"
+  push:
+    branches:
+      - master
+    paths:
+      - "helm/**"
+      - "Dockerfile.*"
+      - "internal/k8s/**"
+      - "cmd/**"
+      - "test/e2e/**"
+      - ".github/workflows/e2e.yml"
+  schedule:
+    - cron: "17 18 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: e2e-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  kind-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [default, networkpolicy]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+      - name: Build gateway image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: Dockerfile.gateway
+          load: true
+          tags: stream-monitor-gateway:e2e
+          cache-from: type=gha,scope=Dockerfile.gateway
+      - name: Build worker image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: Dockerfile.worker
+          load: true
+          tags: stream-monitor-worker:e2e
+          cache-from: type=gha,scope=Dockerfile.worker
+      - name: Create kind cluster
+        if: matrix.mode == 'default'
+        uses: helm/kind-action@v1
+        with:
+          cluster_name: sm-e2e
+      # NetworkPolicy is not enforced by kindnet on every kind version, so the
+      # networkpolicy mode runs on Calico to really test the rules.
+      - name: Create kind cluster (Calico)
+        if: matrix.mode == 'networkpolicy'
+        uses: helm/kind-action@v1
+        with:
+          cluster_name: sm-e2e
+          config: test/e2e/kind-calico.yaml
+      - name: Install Calico
+        if: matrix.mode == 'networkpolicy'
+        run: |
+          kubectl apply -f https://raw.githubusercontent.com/projectcalico/calico/v3.28.2/manifests/calico.yaml
+          kubectl -n kube-system set env daemonset/calico-node CALICO_IPV4POOL_CIDR=10.244.0.0/16 FELIX_IGNORELOOSERPF=true
+          kubectl -n kube-system rollout status daemonset/calico-node --timeout=300s
+          kubectl -n kube-system rollout status deployment/calico-kube-controllers --timeout=300s
+          kubectl wait --for=condition=Ready nodes --all --timeout=300s
+          kubectl -n kube-system rollout status deployment/coredns --timeout=300s
+      - name: Load images into kind
+        run: kind load docker-image stream-monitor-gateway:e2e stream-monitor-worker:e2e --name sm-e2e
+      - name: Set up Helm
+        uses: azure/setup-helm@v5
+      - name: Run smoke test
+        env:
+          ARTIFACT_DIR: e2e-artifacts
+        run: test/e2e/smoke.sh ${{ matrix.mode }}
+      - name: Collect cluster diagnostics (setup failures)
+        if: failure()
+        run: |
+          mkdir -p e2e-artifacts
+          kubectl get nodes,pods -A -o wide > e2e-artifacts/cluster-overview.txt 2>&1 || true
+          kubectl describe pods -n kube-system > e2e-artifacts/kube-system-describe.txt 2>&1 || true
+          kubectl get events -A --sort-by=.lastTimestamp > e2e-artifacts/cluster-events.txt 2>&1 || true
+      - name: Upload diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-diagnostics-${{ matrix.mode }}
+          path: e2e-artifacts/
+          if-no-files-found: ignore
