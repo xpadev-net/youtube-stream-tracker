@@ -395,9 +395,14 @@ func (w *Worker) waitingMode(ctx context.Context) error {
 				})
 				w.setState(StateCompleted)
 				// Deliver stream.ended before reporting completed: the
-				// completed phase lets the Pod be reclaimed.
+				// completed phase lets the Pod be reclaimed. While events
+				// are pending, leave the waiting phase so the gateway does
+				// not stop this monitor as an abandoned reservation.
+				if w.outboxPending() {
+					w.reportStatus(ctx, model.StatusMonitoring, &StatusUpdate{StreamStatus: string(model.StreamStatusEnded)})
+				}
 				w.drainTerminal()
-				w.reportStatus(ctx, model.StatusCompleted, nil)
+				w.reportFinalStatus(model.StatusCompleted)
 				return nil
 			}
 		}
@@ -516,7 +521,7 @@ func (w *Worker) monitoringMode(ctx context.Context) error {
 					return w.takeFatalErr()
 				}
 				w.drainTerminal()
-				w.reportStatus(ctx, model.StatusCompleted, nil)
+				w.reportFinalStatus(model.StatusCompleted)
 				return nil
 			}
 		} else {
@@ -1128,7 +1133,16 @@ func (w *Worker) transitionToError(ctx context.Context, reason string) {
 	// Deliver monitor.error before reporting the error phase, which lets the
 	// Pod be reclaimed.
 	w.drainTerminal()
-	w.reportStatus(ctx, model.StatusError, nil)
+	w.reportFinalStatus(model.StatusError)
+}
+
+// reportFinalStatus reports a terminal phase with a fresh, bounded context:
+// the worker context may already be cancelled by a shutdown that arrived
+// while queued webhooks were being drained.
+func (w *Worker) reportFinalStatus(status model.MonitorStatus) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	w.reportStatus(ctx, status, nil)
 }
 
 // gracefulShutdown performs cleanup on shutdown.

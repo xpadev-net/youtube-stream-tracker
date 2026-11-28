@@ -8,6 +8,7 @@ import (
 
 	"github.com/xpadev-net/youtube-stream-tracker/internal/ffmpeg"
 	"github.com/xpadev-net/youtube-stream-tracker/internal/manifest"
+	"github.com/xpadev-net/youtube-stream-tracker/internal/model"
 	"github.com/xpadev-net/youtube-stream-tracker/internal/webhook"
 )
 
@@ -149,5 +150,36 @@ func TestShutdownCancelsInFlightAnalysisAfterGrace(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatalf("analysis not cancelled after shutdown grace")
+	}
+}
+
+type ctxRecordingCallback struct {
+	spyCallbackClient
+	mu       sync.Mutex
+	statuses []model.MonitorStatus
+	ctxErrs  []error
+}
+
+func (c *ctxRecordingCallback) ReportStatus(ctx context.Context, id string, st model.MonitorStatus, u *StatusUpdate) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.statuses = append(c.statuses, st)
+	c.ctxErrs = append(c.ctxErrs, ctx.Err())
+	return nil
+}
+
+// A shutdown that cancels the worker context during the terminal drain must
+// not prevent the final phase from being reported.
+func TestFinalStatusReportedWithFreshContextAfterShutdown(t *testing.T) {
+	cb := &ctxRecordingCallback{}
+	w := newFastRetryWorker(&flakyWebhookSender{}, cb, &stubYtDlpClient{})
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	w.transitionToError(ctx, "boom")
+
+	cb.mu.Lock()
+	defer cb.mu.Unlock()
+	if len(cb.statuses) != 1 || cb.statuses[0] != model.StatusError || cb.ctxErrs[0] != nil {
+		t.Fatalf("statuses=%v ctxErrs=%v, want one error report with a live ctx", cb.statuses, cb.ctxErrs)
 	}
 }
