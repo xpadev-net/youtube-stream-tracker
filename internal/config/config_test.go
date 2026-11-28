@@ -164,9 +164,7 @@ func TestLoadWorkerConfigInvalid(t *testing.T) {
 }
 
 func TestLoadGatewayConfigWorkerProxy(t *testing.T) {
-	t.Setenv("API_KEY", "a")
-	t.Setenv("INTERNAL_API_KEY", "i")
-	t.Setenv("WEBHOOK_SIGNING_KEY", "w")
+	setGatewayBase(t)
 	t.Setenv("HTTP_PROXY", "http://gw-proxy:1")
 	t.Setenv("WORKER_HTTP_PROXY", "http://w:3128")
 	t.Setenv("WORKER_HTTPS_PROXY", "http://w:3129")
