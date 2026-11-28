@@ -62,9 +62,27 @@ jobs:
           tags: stream-monitor-worker:e2e
           cache-from: type=gha,scope=Dockerfile.worker
       - name: Create kind cluster
+        if: matrix.mode == 'default'
         uses: helm/kind-action@v1
         with:
           cluster_name: sm-e2e
+      # NetworkPolicy is not enforced by kindnet on every kind version, so the
+      # networkpolicy mode runs on Calico to really test the rules.
+      - name: Create kind cluster (Calico)
+        if: matrix.mode == 'networkpolicy'
+        uses: helm/kind-action@v1
+        with:
+          cluster_name: sm-e2e
+          config: test/e2e/kind-calico.yaml
+      - name: Install Calico
+        if: matrix.mode == 'networkpolicy'
+        run: |
+          kubectl apply -f https://raw.githubusercontent.com/projectcalico/calico/v3.28.2/manifests/calico.yaml
+          kubectl -n kube-system set env daemonset/calico-node CALICO_IPV4POOL_CIDR=10.244.0.0/16 FELIX_IGNORELOOSERPF=true
+          kubectl -n kube-system rollout status daemonset/calico-node --timeout=300s
+          kubectl -n kube-system rollout status deployment/calico-kube-controllers --timeout=300s
+          kubectl wait --for=condition=Ready nodes --all --timeout=300s
+          kubectl -n kube-system rollout status deployment/coredns --timeout=300s
       - name: Load images into kind
         run: kind load docker-image stream-monitor-gateway:e2e stream-monitor-worker:e2e --name sm-e2e
       - name: Set up Helm
