@@ -41,10 +41,7 @@ jobs:
           cache: true
       - name: Install govulncheck
         run: go install golang.org/x/vuln/cmd/govulncheck@v1.1.4
-      # TODO: golang.org/x/net が v0.60.0 未満で既知の脆弱性が検出されるため、
-      # go.mod 更新 (別対応) まで非ブロッキング。更新後に continue-on-error を外すこと。
       - name: Run govulncheck
-        continue-on-error: true
         run: govulncheck ./...
 
   helm:
