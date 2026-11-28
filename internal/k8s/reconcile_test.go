@@ -361,11 +361,19 @@ func TestReconcileStartupMissingPodAfterGraceMarksError(t *testing.T) {
 	if result.MissingPods != 1 {
 		t.Errorf("MissingPods = %d, want 1", result.MissingPods)
 	}
-	m, err := s.GetByID(context.Background(), "lost")
-	if err != nil {
-		t.Fatal(err)
+	// GetByID reads the informer cache, which lags the write; poll for it.
+	var got model.MonitorStatus
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if m, err := s.GetByID(context.Background(), "lost"); err == nil {
+			got = m.Status
+			if got == model.StatusError {
+				break
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
-	if m.Status != model.StatusError {
-		t.Errorf("status = %s, want error", m.Status)
+	if got != model.StatusError {
+		t.Errorf("status = %s, want error", got)
 	}
 }
