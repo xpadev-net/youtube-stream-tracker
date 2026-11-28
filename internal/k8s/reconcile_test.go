@@ -289,3 +289,14 @@ func TestStopAbandonedReservationsSkipsPromotionInFlight(t *testing.T) {
 		t.Errorf("promotion in flight must be skipped: stopped=%v calls=%v deleted=%v", got["a"], tr.calls, pods.deleted)
 	}
 }
+
+func TestNewReconcilerCapsMissingPodGraceBelowTimeout(t *testing.T) {
+	short := NewReconciler(nil, nil, nil, "", 2*time.Second)
+	if short.missingPodGrace >= 2*time.Second {
+		t.Fatalf("grace %v must be well below a 2s timeout", short.missingPodGrace)
+	}
+	def := NewReconciler(nil, nil, nil, "", 30*time.Second)
+	if def.missingPodGrace != defaultMissingPodGrace {
+		t.Fatalf("grace = %v, want %v", def.missingPodGrace, defaultMissingPodGrace)
+	}
+}

@@ -81,13 +81,20 @@ func NewReconciler(k8sClient *Client, repo *store.Store, webhookSender *webhook.
 	if timeout == 0 {
 		timeout = 30 * time.Second
 	}
+	// The grace is spent inside the reconcile deadline, so keep it well
+	// below it; otherwise a short timeout would expire on every pass before
+	// a missing Pod could be confirmed.
+	grace := defaultMissingPodGrace
+	if max := timeout / 4; grace > max {
+		grace = max
+	}
 	return &Reconciler{
 		k8sClient:                k8sClient,
 		repo:                     repo,
 		webhookSender:            webhookSender,
 		reconciliationWebhookURL: reconciliationWebhookURL,
 		timeout:                  timeout,
-		missingPodGrace:          defaultMissingPodGrace,
+		missingPodGrace:          grace,
 	}
 }
 
