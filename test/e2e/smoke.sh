@@ -90,7 +90,26 @@ for _ in $(seq 1 90); do POD=$(pod_of "$MID" || true); [ -n "$POD" ] && break; s
 [ -n "$POD" ] || fail "worker pod for $MID not created"
 log "worker pod: $POD"
 
-kubectl wait -n "$NS" --for=condition=Ready "pod/$POD" --timeout=120s || fail "worker pod never became Ready (readOnlyRootFS/non-root start problem?)"
+# Ready, or already exited cleanly (a worker may legitimately finish quickly).
+started=0
+for _ in $(seq 1 120); do
+  pj=$(kubectl get pod -n "$NS" "$POD" -o json)
+  if [ "$(echo "$pj" | jq -r '.status.containerStatuses[0].ready // false')" = true ]; then started=1; break; fi
+  if [ "$(echo "$pj" | jq -r '.status.containerStatuses[0].state.terminated.exitCode // "none"')" = 0 ]; then started=1; break; fi
+  sleep 1
+done
+[ "$started" = 1 ] || fail "worker pod never became Ready (readOnlyRootFS/non-root start problem?)"
+
+# NetworkPolicy enforcement: the API server ClusterIP is in a private range, so
+# the worker must reach it without the policy and must not with it.
+if [ "$(kubectl get pod -n "$NS" "$POD" -o jsonpath='{.status.phase}')" = Running ]; then
+  if kubectl exec -n "$NS" "$POD" -- nc -w 3 -z 10.96.0.1 443 >/dev/null 2>&1; then reach=1; else reach=0; fi
+  if [ "$MODE" = networkpolicy ] && [ "$reach" = 1 ]; then fail "NetworkPolicy not enforced: worker reached 10.96.0.1:443"; fi
+  if [ "$MODE" != networkpolicy ] && [ "$reach" = 0 ]; then log "WARN: control connection to 10.96.0.1:443 failed without policy; enforcement check is inconclusive"; fi
+  log "egress to private range reachable=$reach (mode=$MODE)"
+else
+  log "WARN: worker already exited; skipping NetworkPolicy enforcement probe"
+fi
 
 # Pod spec hardening is really applied
 sc=$(kubectl get pod -n "$NS" "$POD" -o json)
