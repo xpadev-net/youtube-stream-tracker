@@ -102,21 +102,21 @@ var blockedNets = mustParseCIDRs(
 	"203.0.113.0/24",  // TEST-NET-3
 	"240.0.0.0/4",     // reserved + broadcast
 	// IPv6
-	"::/128",        // unspecified
-	"100::/64",      // discard-only
-	"2001::/32",     // Teredo
-	"2001:db8::/32", // documentation
-	"2002::/16",     // 6to4
-	"fc00::/7",      // unique local
-	"fe80::/10",     // link local
-	"ff00::/8",      // multicast
+	"::/128",         // unspecified
+	"100::/64",       // discard-only
+	"2001::/32",      // Teredo
+	"2001:db8::/32",  // documentation
+	"2002::/16",      // 6to4
+	"64:ff9b:1::/48", // local-use NAT64 (RFC 8215), layout unknown
+	"fc00::/7",       // unique local
+	"fe80::/10",      // link local
+	"ff00::/8",       // multicast
 )
 
-// nat64Prefixes are IPv6 prefixes that embed an IPv4 address in the last 32 bits.
-var nat64Prefixes = mustParseCIDRs(
-	"64:ff9b::/96",   // well-known NAT64 (RFC 6052)
-	"64:ff9b:1::/48", // local-use NAT64 (RFC 8215)
-)
+// nat64WellKnown embeds an IPv4 address in the last 32 bits (RFC 6052 /96 layout).
+// The local-use prefix 64:ff9b:1::/48 (RFC 8215) may use other embedding layouts,
+// so it is blocked outright via blockedNets instead of being decoded.
+var nat64WellKnown = mustParseCIDRs("64:ff9b::/96")[0]
 
 func mustParseCIDRs(cidrs ...string) []*net.IPNet {
 	nets := make([]*net.IPNet, 0, len(cidrs))
@@ -139,10 +139,8 @@ func isPrivateIP(ip net.IP) bool {
 		ip = v4
 	} else if len(ip) == net.IPv6len {
 		// NAT64: judge by the embedded IPv4 address.
-		for _, n := range nat64Prefixes {
-			if n.Contains(ip) {
-				return isPrivateIP(net.IP(ip[12:16]))
-			}
+		if nat64WellKnown.Contains(ip) {
+			return isPrivateIP(net.IP(ip[12:16]))
 		}
 		// IPv4-compatible (::a.b.c.d, deprecated): judge by the embedded address.
 		allZero := true

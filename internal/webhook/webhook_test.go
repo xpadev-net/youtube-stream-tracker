@@ -294,7 +294,7 @@ func TestSendOnce_LimitsDrain(t *testing.T) {
 	if _, err := sender.sendOnce(context.Background(), "http://localhost", []byte("{}")); err != nil {
 		t.Fatal(err)
 	}
-	if body.n > maxDrainBytes+64<<10 {
+	if body.n > maxDrainBytes {
 		t.Errorf("read %d bytes, expected about %d", body.n, maxDrainBytes)
 	}
 }

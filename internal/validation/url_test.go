@@ -55,11 +55,12 @@ func TestIsPrivateIP(t *testing.T) {
 		{"::ffff:127.0.0.1", true},
 		{"::ffff:10.0.0.1", true},
 		{"::ffff:100.64.0.1", true},
-		{"64:ff9b::7f00:1", true},    // NAT64 of 127.0.0.1
-		{"64:ff9b::a9fe:a9fe", true}, // NAT64 of 169.254.169.254
-		{"64:ff9b::6440:1", true},    // NAT64 of 100.64.0.1
-		{"64:ff9b:1::a00:1", true},   // local-use NAT64 of 10.0.0.1
-		{"::127.0.0.1", true},        // IPv4-compatible
+		{"64:ff9b::7f00:1", true},       // NAT64 of 127.0.0.1
+		{"64:ff9b::a9fe:a9fe", true},    // NAT64 of 169.254.169.254
+		{"64:ff9b::6440:1", true},       // NAT64 of 100.64.0.1
+		{"64:ff9b:1::a00:1", true},      // local-use NAT64 of 10.0.0.1
+		{"64:ff9b:1:0:a:0:100:0", true}, // local-use NAT64, non-/96 layout
+		{"::127.0.0.1", true},           // IPv4-compatible
 	}
 	for _, tt := range tests {
 		ip := net.ParseIP(tt.ip)
