@@ -223,8 +223,14 @@ func (c *Client) CreateWorkerPod(ctx context.Context, params CreatePodParams) (*
 			}},
 		},
 		Spec: corev1.PodSpec{
+			// The worker never talks to the Kubernetes API; don't expose a token
+			// to a process that handles untrusted media.
+			AutomountServiceAccountToken:  boolPtr(false),
 			TerminationGracePeriodSeconds: int64Ptr(30),
-			RestartPolicy:                 corev1.RestartPolicyNever,
+			SecurityContext: &corev1.PodSecurityContext{
+				SeccompProfile: &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
+			},
+			RestartPolicy: corev1.RestartPolicyNever,
 			Volumes: []corev1.Volume{
 				{
 					Name: "workdir",
@@ -293,12 +299,14 @@ func (c *Client) CreateWorkerPod(ctx context.Context, params CreatePodParams) (*
 					},
 					Resources: corev1.ResourceRequirements{
 						Requests: corev1.ResourceList{
-							corev1.ResourceCPU:    resource.MustParse("100m"),
-							corev1.ResourceMemory: resource.MustParse("256Mi"),
+							corev1.ResourceCPU:              resource.MustParse("100m"),
+							corev1.ResourceMemory:           resource.MustParse("256Mi"),
+							corev1.ResourceEphemeralStorage: resource.MustParse("256Mi"),
 						},
 						Limits: corev1.ResourceList{
-							corev1.ResourceCPU:    resource.MustParse("500m"),
-							corev1.ResourceMemory: resource.MustParse("512Mi"),
+							corev1.ResourceCPU:              resource.MustParse("500m"),
+							corev1.ResourceMemory:           resource.MustParse("512Mi"),
+							corev1.ResourceEphemeralStorage: resource.MustParse("1Gi"),
 						},
 					},
 				},

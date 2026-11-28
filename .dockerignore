@@ -1,0 +1,11 @@
+.git
+.github
+.agent
+docs
+helm
+*.md
+.gitignore
+.dockerignore
+Dockerfile.*
+docker-compose.yaml
+**/*_test.go

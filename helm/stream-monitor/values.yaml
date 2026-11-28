@@ -37,6 +37,18 @@ worker:
       cpu: 200m
       memory: 256Mi
 
+# NetworkPolicy for worker pods (opt-in; requires a CNI that enforces it).
+# Workers process untrusted media, so egress is limited to DNS, the gateway
+# internal API and public internet (private/link-local ranges are blocked).
+networkPolicy:
+  enabled: false
+  # Extra CIDRs excluded from the worker's public-internet egress rule
+  extraExceptCidrs: []
+  # Namespace/pod selector of the cluster DNS (defaults to kube-system kube-dns)
+  dnsNamespace: kube-system
+  dnsPodLabels:
+    k8s-app: kube-dns
+
 # Secrets
 secrets:
   # API key for external clients

@@ -14,14 +14,6 @@ rules:
   - apiGroups: [""]
     resources: ["services"]
     verbs: ["get", "list", "watch"]
-  # Pod logs for debugging
-  - apiGroups: [""]
-    resources: ["pods/log"]
-    verbs: ["get"]
-  # Secret access for worker pod configuration
-  - apiGroups: [""]
-    resources: ["secrets"]
-    verbs: ["get"]
   # StreamMonitor custom resource management — this is now the only store
   # of monitor state (see helm/stream-monitor/crds/streammonitor-crd.yaml)
   - apiGroups: ["streamtracker.xpadev.net"]
