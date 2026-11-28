@@ -3,6 +3,7 @@ package ffmpeg
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -39,12 +40,30 @@ type AnalysisResult struct {
 	Silence *SilenceDetectResult
 }
 
+const (
+	// DefaultAnalyzeTimeout bounds the whole AnalyzeSegment call.
+	DefaultAnalyzeTimeout = 2 * time.Minute
+	// DefaultCommandTimeout bounds each individual ffprobe/ffmpeg invocation.
+	DefaultCommandTimeout = 45 * time.Second
+	// killWaitDelay is how long to wait for I/O to drain after the process is killed
+	// (guards against orphaned children keeping the output pipes open).
+	killWaitDelay = 2 * time.Second
+)
+
+var (
+	blackRegex        = regexp.MustCompile(`black_start:([0-9.]+)\s+black_end:([0-9.]+)\s+black_duration:([0-9.]+)`)
+	silenceStartRegex = regexp.MustCompile(`silence_start:\s*([0-9.]+)`)
+	silenceEndRegex   = regexp.MustCompile(`silence_end:\s*([0-9.]+)\s*\|\s*silence_duration:\s*([0-9.]+)`)
+)
+
 // Analyzer handles FFmpeg-based media analysis.
 type Analyzer struct {
 	ffmpegPath         string
 	ffprobePath        string
 	tmpDir             string
 	silenceDBThreshold float64
+	analyzeTimeout     time.Duration
+	commandTimeout     time.Duration
 }
 
 // NewAnalyzer creates a new FFmpeg analyzer.
@@ -63,7 +82,38 @@ func NewAnalyzer(ffmpegPath, ffprobePath, tmpDir string, silenceDBThreshold floa
 		ffprobePath:        ffprobePath,
 		tmpDir:             tmpDir,
 		silenceDBThreshold: silenceDBThreshold,
+		analyzeTimeout:     DefaultAnalyzeTimeout,
+		commandTimeout:     DefaultCommandTimeout,
 	}
+}
+
+// SetTimeouts overrides the overall (per AnalyzeSegment) and per-command timeouts.
+// Non-positive values keep the current setting.
+func (a *Analyzer) SetTimeouts(analyze, command time.Duration) {
+	if analyze > 0 {
+		a.analyzeTimeout = analyze
+	}
+	if command > 0 {
+		a.commandTimeout = command
+	}
+}
+
+// runCommand runs a command with the per-command timeout and returns its captured output.
+func (a *Analyzer) runCommand(ctx context.Context, name string, args []string) (stdout, stderr string, err error) {
+	cctx, cancel := context.WithTimeout(ctx, a.commandTimeout)
+	defer cancel()
+
+	cmd := exec.CommandContext(cctx, name, args...)
+	cmd.WaitDelay = killWaitDelay
+	var outBuf, errBuf bytes.Buffer
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &errBuf
+
+	err = cmd.Run()
+	if err != nil && errors.Is(cctx.Err(), context.DeadlineExceeded) {
+		err = fmt.Errorf("timed out after %s: %w", a.commandTimeout, context.DeadlineExceeded)
+	}
+	return outBuf.String(), errBuf.String(), err
 }
 
 // EnsureTmpDir creates the temporary directory if it doesn't exist.
@@ -73,6 +123,9 @@ func (a *Analyzer) EnsureTmpDir() error {
 
 // AnalyzeSegment performs black and silence detection on a segment file.
 func (a *Analyzer) AnalyzeSegment(ctx context.Context, segmentPath string) (*AnalysisResult, error) {
+	ctx, cancel := context.WithTimeout(ctx, a.analyzeTimeout)
+	defer cancel()
+
 	// First, get the duration of the segment
 	duration, err := a.getDuration(ctx, segmentPath)
 	if err != nil {
@@ -106,21 +159,20 @@ func (a *Analyzer) getDuration(ctx context.Context, filePath string) (float64, e
 		filePath,
 	}
 
-	cmd := exec.CommandContext(ctx, a.ffprobePath, args...)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-
-	if err := cmd.Run(); err != nil {
-		return 0, fmt.Errorf("ffprobe failed: %w (stderr: %s)", err, stderr.String())
+	stdout, stderr, err := a.runCommand(ctx, a.ffprobePath, args)
+	if err != nil {
+		return 0, fmt.Errorf("ffprobe failed: %w (stderr: %s)", err, stderr)
 	}
 
-	durationStr := strings.TrimSpace(stdout.String())
-	duration, err := strconv.ParseFloat(durationStr, 64)
+	return parseDuration(stdout)
+}
+
+// parseDuration parses ffprobe's duration output.
+func parseDuration(out string) (float64, error) {
+	duration, err := strconv.ParseFloat(strings.TrimSpace(out), 64)
 	if err != nil {
 		return 0, fmt.Errorf("parse duration: %w", err)
 	}
-
 	return duration, nil
 }
 
@@ -137,23 +189,23 @@ func (a *Analyzer) detectBlack(ctx context.Context, filePath string, totalDurati
 		"-",
 	}
 
-	cmd := exec.CommandContext(ctx, a.ffmpegPath, args...)
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-
 	// FFmpeg outputs blackdetect info to stderr
-	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("ffmpeg blackdetect failed: %w (stderr: %s)", err, stderr.String())
+	_, stderr, err := a.runCommand(ctx, a.ffmpegPath, args)
+	if err != nil {
+		return nil, fmt.Errorf("ffmpeg blackdetect failed: %w (stderr: %s)", err, stderr)
 	}
 
+	return parseBlackDetect(stderr, totalDuration), nil
+}
+
+// parseBlackDetect parses ffmpeg blackdetect stderr output.
+// Format: [blackdetect @ 0x...] black_start:0 black_end:2.0 black_duration:2.0
+func parseBlackDetect(stderr string, totalDuration float64) *BlackDetectResult {
 	result := &BlackDetectResult{
 		TotalDuration: totalDuration,
 	}
 
-	// Parse blackdetect output
-	// Format: [blackdetect @ 0x...] black_start:0 black_end:2.0 black_duration:2.0
-	blackRegex := regexp.MustCompile(`black_start:([0-9.]+)\s+black_end:([0-9.]+)\s+black_duration:([0-9.]+)`)
-	matches := blackRegex.FindAllStringSubmatch(stderr.String(), -1)
+	matches := blackRegex.FindAllStringSubmatch(stderr, -1)
 
 	var totalBlackDuration float64
 	var firstBlackStart float64 = -1
@@ -182,7 +234,7 @@ func (a *Analyzer) detectBlack(ctx context.Context, filePath string, totalDurati
 		result.FullyBlack = result.BlackRatio > 0.9
 	}
 
-	return result, nil
+	return result
 }
 
 // detectSilence detects silence in a media file.
@@ -198,28 +250,25 @@ func (a *Analyzer) detectSilence(ctx context.Context, filePath string, totalDura
 		"-",
 	}
 
-	cmd := exec.CommandContext(ctx, a.ffmpegPath, args...)
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-
 	// FFmpeg outputs silencedetect info to stderr
-	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("ffmpeg silencedetect failed: %w (stderr: %s)", err, stderr.String())
+	_, stderr, err := a.runCommand(ctx, a.ffmpegPath, args)
+	if err != nil {
+		return nil, fmt.Errorf("ffmpeg silencedetect failed: %w (stderr: %s)", err, stderr)
 	}
 
+	return parseSilenceDetect(stderr, totalDuration), nil
+}
+
+// parseSilenceDetect parses ffmpeg silencedetect stderr output.
+// Format: [silencedetect @ 0x...] silence_start: 0
+// Format: [silencedetect @ 0x...] silence_end: 2.0 | silence_duration: 2.0
+func parseSilenceDetect(stderrStr string, totalDuration float64) *SilenceDetectResult {
 	result := &SilenceDetectResult{
 		TotalDuration: totalDuration,
 	}
 
-	// Parse silencedetect output
-	// Format: [silencedetect @ 0x...] silence_start: 0
-	// Format: [silencedetect @ 0x...] silence_end: 2.0 | silence_duration: 2.0
-	startRegex := regexp.MustCompile(`silence_start:\s*([0-9.]+)`)
-	endRegex := regexp.MustCompile(`silence_end:\s*([0-9.]+)\s*\|\s*silence_duration:\s*([0-9.]+)`)
-
-	stderrStr := stderr.String()
-	startMatches := startRegex.FindAllStringSubmatch(stderrStr, -1)
-	endMatches := endRegex.FindAllStringSubmatch(stderrStr, -1)
+	startMatches := silenceStartRegex.FindAllStringSubmatch(stderrStr, -1)
+	endMatches := silenceEndRegex.FindAllStringSubmatch(stderrStr, -1)
 
 	var totalSilenceDuration float64
 	var firstSilenceStart float64 = -1
@@ -266,7 +315,7 @@ func (a *Analyzer) detectSilence(ctx context.Context, filePath string, totalDura
 		result.FullySilent = result.SilenceRatio > 0.9
 	}
 
-	return result, nil
+	return result
 }
 
 // SaveSegment saves segment data to a temporary file and returns the path.
