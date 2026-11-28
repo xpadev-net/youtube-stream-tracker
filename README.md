@@ -83,4 +83,5 @@ Webhook 仕様
 - Gateway Deployment: 非 root (UID 65532)、`seccompProfile: RuntimeDefault`、読み取り専用ルート FS、capabilities 全 drop。Gateway / webhook-demo / worker の各 Dockerfile も非 root で動作します。
 - Dockerfile: ベースは `alpine:3.22`。worker の yt-dlp / streamlink は `--build-arg YT_DLP_VERSION=... STREAMLINK_VERSION=...` でバージョン固定されています。`.dockerignore` で `.git` / `docs` 等をビルドコンテキストから除外しています。
 - RBAC: 実際に使わない `secrets get` と `pods/log` を削除しました。
+- `UNSAFE_ALLOW_PRIVATE_OUTBOUND=true`: webhook / 配信 URL のプライベート・ループバック宛て検証を無効化する kind e2e 専用の環境変数です。**本番では使用禁止**で、`ENVIRONMENT=production` の gateway はこの変数が立っていると起動を拒否します。Helm では `gateway.environment`（既定 `production`）が `ENVIRONMENT` になり、`gateway.extraEnv` に `UNSAFE_*` を入れて production のままレンダリングすると `helm` がエラーにします。e2e は `--set gateway.environment=e2e` と `gateway.extraEnv` で明示的に有効化します。
 - NetworkPolicy (任意): `networkPolicy.enabled=true` で worker Pod の ingress を全拒否し、egress を DNS / gateway (8080) / 公開インターネット (80, 443。プライベート・リンクローカル帯は除外) に限定します。除外 CIDR は `networkPolicy.extraExceptCidrs`、DNS の場所は `networkPolicy.dnsNamespace` / `dnsPodLabels` で調整できます。NetworkPolicy を強制する CNI が必要です。プロキシ経由で外部へ出す場合はプロキシ宛ての許可を別途追加してください。

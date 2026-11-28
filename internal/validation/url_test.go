@@ -148,3 +148,24 @@ func TestSafeHTTPClientPrivateOverride(t *testing.T) {
 		t.Fatalf("loopback should be reachable with override: %v", err)
 	}
 }
+
+func TestCheckPrivateOutboundAllowed(t *testing.T) {
+	tests := []struct {
+		name, val, env string
+		wantErr        bool
+	}{
+		{"unset in production", "", "production", false},
+		{"enabled in production", "true", "production", true},
+		{"enabled in e2e", "true", "e2e", false},
+		{"enabled in development", "true", "development", false},
+		{"not exactly true in production", "1", "production", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv(AllowPrivateOutboundEnv, tt.val)
+			if err := CheckPrivateOutboundAllowed(tt.env); (err != nil) != tt.wantErr {
+				t.Fatalf("err = %v, wantErr %v", err, tt.wantErr)
+			}
+		})
+	}
+}

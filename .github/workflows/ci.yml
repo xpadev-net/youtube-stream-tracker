@@ -13,7 +13,25 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  # Must match the golang tag in Dockerfile.* (checked by the toolchain job),
+  # so the compiler that tests the code is the one that ships it. When
+  # dependabot bumps the Docker golang tag, bump this value in the same PR.
+  GO_VERSION: "1.27"
+
 jobs:
+  toolchain:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: Dockerfile Go version matches CI
+        run: |
+          for f in Dockerfile.*; do
+            tag=$(grep -m1 '^FROM golang:' "$f" | sed -E 's/^FROM golang:([0-9]+\.[0-9]+)[^ ]* .*/\1/')
+            [ "$tag" = "$GO_VERSION" ] || { echo "$f uses golang:$tag but CI GO_VERSION is $GO_VERSION"; exit 1; }
+          done
+
   test:
     runs-on: ubuntu-latest
     steps:
@@ -22,7 +40,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: "1.26.11"
+          go-version: ${{ env.GO_VERSION }}
           cache: true
       - name: Go vet
         run: go vet ./...
@@ -37,7 +55,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: "1.26.11"
+          go-version: ${{ env.GO_VERSION }}
           cache: true
       - name: Install govulncheck
         run: go install golang.org/x/vuln/cmd/govulncheck@v1.1.4
@@ -63,6 +81,13 @@ jobs:
             echo "replicaCount=2 should fail without acknowledgeMultiReplicaRaces"; exit 1
           fi
           helm template stream-monitor helm/stream-monitor --set gateway.replicaCount=2 --set gateway.acknowledgeMultiReplicaRaces=true > /dev/null
+      - name: Helm template (UNSAFE_* extraEnv guard)
+        run: |
+          args=(--set 'gateway.extraEnv[0].name=UNSAFE_ALLOW_PRIVATE_OUTBOUND' --set-string 'gateway.extraEnv[0].value=true')
+          if helm template stream-monitor helm/stream-monitor "${args[@]}" >/dev/null 2>&1; then
+            echo "UNSAFE_* extraEnv should fail in production"; exit 1
+          fi
+          helm template stream-monitor helm/stream-monitor "${args[@]}" --set gateway.environment=e2e > /dev/null
       - name: Helm template (terminalRetention values)
         run: |
           check() { # $1: expected value, rest: helm args
