@@ -327,3 +327,30 @@ func TestUpdateMonitorRejectsInvertedSchedule(t *testing.T) {
 		t.Fatalf("err = %v, want ErrInvalidSchedule", err)
 	}
 }
+
+func TestTransitionStatusReturnsLiveMonitor(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	start := time.Now().Add(time.Hour).UTC().Truncate(time.Second)
+	cfg := model.DefaultMonitorConfig()
+	cfg.ScheduledStartTime = &start
+	if _, err := s.Create(ctx, CreateMonitorParams{
+		ID: "mon-tr", StreamURL: "https://www.youtube.com/watch?v=tr",
+		CallbackURL: "https://example.com/cb", Config: cfg, InitialPhase: model.StatusScheduled,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Wrong expected phase: no transition, no monitor.
+	m, ok, err := s.TransitionStatus(ctx, "mon-tr", model.StatusWaiting, model.StatusInitializing)
+	if err != nil || ok || m != nil {
+		t.Fatalf("mismatch: m=%v ok=%v err=%v", m, ok, err)
+	}
+	m, ok, err = s.TransitionStatus(ctx, "mon-tr", model.StatusScheduled, model.StatusInitializing)
+	if err != nil || !ok || m == nil {
+		t.Fatalf("transition: m=%v ok=%v err=%v", m, ok, err)
+	}
+	if m.Status != model.StatusInitializing || m.Config.ScheduledStartTime == nil || !m.Config.ScheduledStartTime.Equal(start) {
+		t.Errorf("returned monitor wrong: %+v", m)
+	}
+}
