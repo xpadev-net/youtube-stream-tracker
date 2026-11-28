@@ -15,8 +15,8 @@ After this change, a caller can register a stream slot ahead of time — the str
 - [x] (2026-11-28) Plan 1 complete (merged).
 - [x] (2026-11-28) Unit A, foundation (steps 1-3): `scheduled_end_time`, `IsActive()` includes scheduled, `Store.ListScheduled`, `SCHEDULE_LEAD_TIME`, deferred Pod creation in `CreateMonitor`.
 - [x] (2026-11-28) Unit B: `SchedulePromoter` (`internal/k8s/schedule.go`, step 4) and its wiring in `cmd/gateway/main.go`, with unit tests against a fake store and Pod creator. Cluster checks (Concrete Steps 2-5) are not yet run; they belong to unit D.
-- [ ] Unit C: abandoned-reservation safety net (step 5).
-- [ ] Unit D: end-to-end validation on kind and docs.
+- [x] (2026-11-28) Unit C: abandoned-reservation safety net (step 5).
+- [x] (2026-11-28) Unit D: validation of Concrete Steps 1 and 3-7 (3-7 against a real kube-apiserver + etcd, not kind; see Artifacts) and docs (README, `docs/requirements.md`). Step 2 (image build, `kind load`, `helm install`) was not run because kind cannot start in the available sandbox; only `helm template` was checked. Re-run step 2 on a real kind cluster when one is available.
 
 Rollout note: until unit B ships, a reservation (start more than the lead time away) is never promoted to a Pod. Deploy A, B and C together; do not release A alone.
 
@@ -156,7 +156,38 @@ Every step in "Concrete Steps" can be re-run safely, for the same reasons given 
 
 ## Artifacts and Notes
 
-(To be filled in during implementation with real `kubectl`/`curl` transcripts proving each Concrete Step, per PLANS.md's requirement to capture evidence.)
+Unit D validation, 2026-11-28. `kind` could not be used: the cloud sandbox runs cgroup v1 without kubelet privileges, and `kubeadm init` inside the kind node container fails (apiserver never starts). Instead a real `kube-apiserver` + `etcd` v1.31.0 (the envtest binaries) were started, the CRD was applied, and the Gateway binary ran as a local process with `SCHEDULE_LEAD_TIME=30s RECONCILE_INTERVAL=5s RECONCILE_TIMEOUT=5s`. There is no kubelet or scheduler, so worker Pods stay `Pending` and never run; this does not matter for these steps, which only observe Pod creation/deletion and CRD phases. The Gateway outbound-URL check rejects private IPs, so the test binary was built with that check relaxed (local-only patch, not committed) so that `cmd/webhook-demo` on 127.0.0.1 could receive webhooks. The Gateway also needs a Service labelled `app.kubernetes.io/component=gateway` (created by hand, as the Helm chart would).
+
+    # step 3: far-future reservation (start +1h, end +2h)
+    {"monitor_id":"mon-...5205","status":"scheduled",...}   HTTP 201
+    $ kubectl get pods                  -> No resources found in default namespace.
+    $ kubectl get streammonitor         -> mon-...5205  scheduled
+
+    # step 4: start +10s (inside the 30s lead time)
+    {"monitor_id":"mon-...22a2","status":"initializing",...}   HTTP 201
+    $ kubectl get pods                  -> stream-monitor-mon-...22a2  0/1 Pending   (created immediately)
+
+    # step 5: start +50s, lead 30s, no further API call
+    07:44:37 created: scheduled, no Pod
+    07:44:58 still scheduled
+    07:45:03 monitor mon-...1fdc: initializing, Pod stream-monitor-mon-...1fdc appears   (start 07:45:27 - 30s = 07:44:57, within one 5s tick)
+
+    # step 6: start +2s, end +8s, never goes live (tolerance 5s)
+    07:45:33 phase initializing, Pod present
+    07:45:38 phase stopped, Pod deleted
+    webhook-demo: Event Type: monitor.error, reason: reservation_abandoned,
+      reconciliation_action: stop_abandoned_reservation, previous_status: initializing,
+      scheduled_end_time: 2026-11-28T07:45:30Z, "Signature verified: OK"
+
+    # step 7: same schedule, status patched to monitoring (simulating a live stream)
+    scheduled_end_time 07:45:30; observed through 07:45:58 (~28s past end, 5+ ticks past end+5s tolerance):
+    phase stays monitoring, Pod stream-monitor-mon-...ae54 still present.
+
+Step 1 (`go test ./internal/k8s/... ./internal/api/...`) passes, as does CI `test`. Step 2 (image build, `kind load`, `helm install`) was not run; `helm template --set monitoring.scheduleLeadTime=30s` renders `SCHEDULE_LEAD_TIME: "30s"` into the ConfigMap, and the Gateway behaviour was exercised directly as above.
+
+## Outcomes & Retrospective
+
+All five behaviours the plan promises were observed end to end against a real apiserver: no Pod for a far-future reservation, immediate Pod for a near-term one, automatic promotion with no API call, automatic `stopped` + `monitor.error` webhook for an abandoned reservation, and no stop of a `monitoring` monitor past `scheduled_end_time`. No bug was found by this validation. Not covered: real `kind` with a running worker (sandbox limitation), the known narrow window from Unit C (stream going live while `stream.started` is in flight at exactly `scheduled_end_time + tolerance`), and multi-replica Gateways. Observations worth knowing: the abandoned-reservation webhook uses the `monitor.error` event type (with `reason: reservation_abandoned`) rather than a dedicated event; and the Gateway's outbound URL validation always rejects private IPs, so local/e2e webhook receivers need a public address or a dev build.
 
 ## Interfaces and Dependencies
 

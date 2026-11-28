@@ -103,6 +103,7 @@ POST /api/v1/monitors
 | `config.silence_threshold_sec`     | int    | -    | 30         | 無音判定閾値（秒）                                     |
 | `config.silence_db_threshold`      | float  | -    | -50        | 無音判定の音量閾値（dB）                               |
 | `config.scheduled_start_time`      | string | -    | null       | 予定開始時刻（ISO 8601形式）                           |
+| `config.scheduled_end_time`        | string | -    | null       | 予定終了時刻（ISO 8601形式）。配信が開始されないまま超過した予約を自動停止する期限（`monitoring` 中の監視は停止しない） |
 | `config.start_delay_tolerance_sec` | int    | -    | 300        | 開始遅延許容時間（秒）                                 |
 | `metadata`                         | object | -    | {}         | コールバック時に含める任意のメタデータ                 |
 
@@ -1348,6 +1349,7 @@ stream-monitor/
 | `MAX_MONITORS`               | 最大同時監視数（デフォルト: 50）                  | -    |
 | `HTTP_PROXY` / `HTTPS_PROXY` | `yt-dlp` 使用時のプロキシ設定（IPブロック回避用） | -    |
 | `GATEWAY_RECONCILE_TIMEOUT`  | 起動時再整合のタイムアウト（デフォルト: 30秒）    | -    |
+| `SCHEDULE_LEAD_TIME`         | `scheduled_start_time` の何前に予約へ Worker Pod を作成するか（Go duration、デフォルト: 10m） | -    |
 
 ### 14.3 RBAC設定
 
