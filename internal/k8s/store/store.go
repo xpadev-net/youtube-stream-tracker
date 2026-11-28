@@ -83,7 +83,21 @@ type Store struct {
 	// check against the same (stale) cache snapshot. It does not protect
 	// against multiple gateway replicas; see docs.
 	createMu sync.Mutex
+	// pending holds monitors Create has written (id -> stream identity) but
+	// the cache has not yet shown with a phase. Guarded by createMu. They
+	// still count toward MaxActive and duplicate checks, so a delayed or
+	// timed-out cache catch-up cannot let the next Create slip through.
+	pending map[string]pendingCreate
 }
+
+type pendingCreate struct {
+	identity string
+	at       time.Time
+}
+
+// pendingTTL drops pending entries the cache never showed (e.g. deleted
+// before the watch delivered them) so they cannot block creates forever.
+const pendingTTL = time.Minute
 
 // NewStore creates a Store backed by dyn for StreamMonitor objects in the
 // given namespace. The returned Store is not usable for reads until Run has
@@ -208,34 +222,19 @@ func (s *Store) Create(ctx context.Context, p CreateMonitorParams) (*model.Monit
 	s.createMu.Lock()
 	defer s.createMu.Unlock()
 
-	if p.MaxActive > 0 {
-		count, err := s.CountActiveMonitors(ctx)
-		if err != nil {
-			return nil, err
-		}
-		if count >= p.MaxActive {
-			return nil, ErrMaxMonitors
-		}
+	// One cache snapshot (not per-phase lookups, which could miss a monitor
+	// moving between phases mid-check), merged with not-yet-visible creations.
+	active := s.activeIdentitiesLocked()
+	if p.MaxActive > 0 && len(active) >= p.MaxActive {
+		return nil, ErrMaxMonitors
 	}
-
-	// Compare by identity over the (bounded) set of active monitors rather
-	// than by hash: monitors created before URL normalization may be stored
-	// with a different scheme/host or extra query parameters.
+	// Compare by identity rather than hash: monitors created before URL
+	// normalization may be stored with a different scheme/host or extra query
+	// parameters.
 	wantIdentity := streamIdentity(p.StreamURL)
-	for _, phase := range []model.MonitorStatus{model.StatusInitializing, model.StatusWaiting, model.StatusMonitoring, model.StatusScheduled} {
-		existing, err := s.informer.GetIndexer().ByIndex(indexPhase, string(phase))
-		if err != nil {
-			return nil, fmt.Errorf("check duplicate stream URL: %w", err)
-		}
-		for _, obj := range existing {
-			u, ok := obj.(*unstructured.Unstructured)
-			if !ok {
-				continue
-			}
-			su, _, _ := unstructured.NestedString(u.Object, "spec", "streamURL")
-			if streamIdentity(su) == wantIdentity {
-				return nil, ErrDuplicateMonitor
-			}
+	for _, ident := range active {
+		if ident == wantIdentity {
+			return nil, ErrDuplicateMonitor
 		}
 	}
 
@@ -296,6 +295,10 @@ func (s *Store) Create(ctx context.Context, p CreateMonitorParams) (*model.Monit
 
 	// Wait until the informer cache reflects the new object (with its
 	// phase) before releasing createMu, so a following Create cannot miss it.
+	if s.pending == nil {
+		s.pending = map[string]pendingCreate{}
+	}
+	s.pending[p.ID] = pendingCreate{identity: streamIdentity(p.StreamURL), at: time.Now()}
 	s.waitForCache(ctx, p.ID)
 
 	result, err := fromUnstructured(updated)
@@ -303,6 +306,38 @@ func (s *Store) Create(ctx context.Context, p CreateMonitorParams) (*model.Monit
 		return nil, fmt.Errorf("convert from unstructured: %w", err)
 	}
 	return toMonitor(result), nil
+}
+
+// activeIdentitiesLocked returns id -> stream identity for every active
+// monitor in one cache snapshot plus pending creations the cache has not
+// shown yet, dropping pending entries the cache now reflects. Callers hold
+// createMu.
+func (s *Store) activeIdentitiesLocked() map[string]string {
+	out := map[string]string{}
+	seen := map[string]bool{}
+	for _, obj := range s.informer.GetIndexer().List() {
+		u, ok := obj.(*unstructured.Unstructured)
+		if !ok {
+			continue
+		}
+		phase, _, _ := unstructured.NestedString(u.Object, "status", "phase")
+		if phase == "" {
+			continue
+		}
+		seen[u.GetName()] = true
+		if model.MonitorStatus(phase).IsActive() {
+			su, _, _ := unstructured.NestedString(u.Object, "spec", "streamURL")
+			out[u.GetName()] = streamIdentity(su)
+		}
+	}
+	for id, pc := range s.pending {
+		if seen[id] || time.Since(pc.at) > pendingTTL {
+			delete(s.pending, id)
+			continue
+		}
+		out[id] = pc.identity
+	}
+	return out
 }
 
 // waitForCache blocks (bounded) until the cache holds id with a non-empty
