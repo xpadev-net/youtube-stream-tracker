@@ -1060,33 +1060,46 @@ func (s *Store) StampMissingTerminalTransitionTimes(ctx context.Context, now tim
 		if ctx.Err() != nil {
 			break
 		}
-		live, err := s.getLive(ctx, id)
+		n, err := s.stampOne(ctx, id, now)
 		if err != nil {
-			if errors.Is(err, ErrMonitorNotFound) {
-				continue
-			}
 			return stamped, err
 		}
-		phase, _, _ := unstructured.NestedString(live.Object, "status", "phase")
-		if !isTerminalPhase(model.MonitorStatus(phase)) {
-			continue
-		}
-		if _, found, _ := unstructured.NestedString(live.Object, "status", "phaseTransitionTime"); found {
-			continue
-		}
-		ts := now.UTC().Format(time.RFC3339)
-		if err := unstructured.SetNestedField(live.Object, ts, "status", "phaseTransitionTime"); err != nil {
-			return stamped, fmt.Errorf("set phaseTransitionTime: %w", err)
-		}
-		if _, err := s.dyn.Resource(v1alpha1.GVR).Namespace(s.namespace).UpdateStatus(ctx, live, metav1.UpdateOptions{}); err != nil {
-			if k8serrors.IsConflict(err) || k8serrors.IsNotFound(err) {
-				continue
-			}
-			return stamped, fmt.Errorf("update status: %w", err)
-		}
-		stamped++
+		stamped += n
 	}
 	return stamped, nil
+}
+
+// stampTimeout bounds the Kubernetes calls made to stamp one monitor.
+const stampTimeout = 30 * time.Second
+
+func (s *Store) stampOne(parent context.Context, id string, now time.Time) (int, error) {
+	ctx, cancel := context.WithTimeout(parent, stampTimeout)
+	defer cancel()
+	live, err := s.getLive(ctx, id)
+	if err != nil {
+		if errors.Is(err, ErrMonitorNotFound) {
+			return 0, nil
+		}
+		return 0, err
+	}
+	phase, _, _ := unstructured.NestedString(live.Object, "status", "phase")
+	if !isTerminalPhase(model.MonitorStatus(phase)) {
+		return 0, nil
+	}
+	if _, found, _ := unstructured.NestedString(live.Object, "status", "phaseTransitionTime"); found {
+		return 0, nil
+	}
+	ts := now.UTC().Format(time.RFC3339)
+	if err := unstructured.SetNestedField(live.Object, ts, "status", "phaseTransitionTime"); err != nil {
+		return 0, fmt.Errorf("set phaseTransitionTime: %w", err)
+	}
+	if _, err := s.dyn.Resource(v1alpha1.GVR).Namespace(s.namespace).UpdateStatus(ctx, live, metav1.UpdateOptions{}); err != nil {
+		if k8serrors.IsConflict(err) || k8serrors.IsNotFound(err) {
+			return 0, nil
+		}
+		return 0, fmt.Errorf("update status: %w", err)
+	}
+	return 1, nil
 }
 
 // DeleteTerminalIfOlderThan deletes a monitor only if, on a fresh live read,
