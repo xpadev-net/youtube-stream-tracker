@@ -9,10 +9,12 @@ import (
 	"testing"
 	"time"
 
+	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/dynamic"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 
 	"github.com/xpadev-net/youtube-stream-tracker/internal/k8s/apis/streamtracker/v1alpha1"
@@ -777,5 +779,84 @@ func TestTerminalGC(t *testing.T) {
 	}
 	if ok, err := s.DeleteTerminalIfOlderThan(ctx, "old", cutoff); ok || err != nil {
 		t.Errorf("deleting missing: ok=%v err=%v", ok, err)
+	}
+}
+
+// optsCapturingDyn records the DeleteOptions passed to Delete (the fake
+// dynamic client drops them) and optionally fails the call.
+type optsCapturingDyn struct {
+	dynamic.Interface
+	opts    *metav1.DeleteOptions
+	failErr error
+}
+
+func (d *optsCapturingDyn) Resource(gvr schema.GroupVersionResource) dynamic.NamespaceableResourceInterface {
+	return &optsCapturingNSRes{NamespaceableResourceInterface: d.Interface.Resource(gvr), d: d}
+}
+
+type optsCapturingNSRes struct {
+	dynamic.NamespaceableResourceInterface
+	d *optsCapturingDyn
+}
+
+func (r *optsCapturingNSRes) Namespace(ns string) dynamic.ResourceInterface {
+	return &optsCapturingRes{ResourceInterface: r.NamespaceableResourceInterface.Namespace(ns), d: r.d}
+}
+
+type optsCapturingRes struct {
+	dynamic.ResourceInterface
+	d *optsCapturingDyn
+}
+
+func (r *optsCapturingRes) Delete(ctx context.Context, name string, opts metav1.DeleteOptions, sub ...string) error {
+	o := opts
+	r.d.opts = &o
+	if r.d.failErr != nil {
+		return r.d.failErr
+	}
+	return r.ResourceInterface.Delete(ctx, name, opts, sub...)
+}
+
+// The delete must carry the live object's UID and resourceVersion as
+// preconditions, and a conflict (the object changed or was replaced after the
+// live read) must leave it alone.
+func TestTerminalGCDeletePreconditions(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	cutoff := now.Add(-24 * time.Hour)
+
+	createInPhase(t, s, "pre", model.StatusInitializing, model.DefaultMonitorConfig())
+	setPhaseAt(t, s, "pre", model.StatusCompleted, now.Add(-48*time.Hour).Format(time.RFC3339))
+	// The fake does not assign UIDs; give the object one.
+	live, err := s.getLive(ctx, "pre")
+	if err != nil {
+		t.Fatal(err)
+	}
+	live.SetUID("uid-1")
+	if _, err := s.dyn.Resource(v1alpha1.GVR).Namespace(s.namespace).Update(ctx, live, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	live, _ = s.getLive(ctx, "pre")
+
+	capt := &optsCapturingDyn{Interface: s.dyn, failErr: k8serrors.NewConflict(v1alpha1.GVR.GroupResource(), "pre", errors.New("changed"))}
+	s.dyn = capt
+
+	ok, err := s.DeleteTerminalIfOlderThan(ctx, "pre", cutoff)
+	if err != nil || ok {
+		t.Fatalf("conflict must skip deletion: ok=%v err=%v", ok, err)
+	}
+	p := capt.opts.Preconditions
+	if p == nil || p.UID == nil || *p.UID != live.GetUID() || *p.UID != "uid-1" ||
+		p.ResourceVersion == nil || *p.ResourceVersion != live.GetResourceVersion() {
+		t.Fatalf("preconditions = %+v, want UID %q and resourceVersion %q", p, live.GetUID(), live.GetResourceVersion())
+	}
+	if _, err := s.getLive(ctx, "pre"); err != nil {
+		t.Fatalf("monitor must remain after conflict: %v", err)
+	}
+
+	capt.failErr = nil
+	if ok, err := s.DeleteTerminalIfOlderThan(ctx, "pre", cutoff); err != nil || !ok {
+		t.Fatalf("delete after conflict cleared: ok=%v err=%v", ok, err)
 	}
 }
