@@ -458,3 +458,18 @@ func TestFetchSegmentUsesSegmentTimeout(t *testing.T) {
 		t.Fatalf("manifest fetch should use the short manifest timeout")
 	}
 }
+
+func TestGetNewSegmentsSelfReferencingMasterPlaylist(t *testing.T) {
+	var hits int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&hits, 1)
+		_, _ = w.Write([]byte("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=100\nloop.m3u8\n"))
+	}))
+	defer server.Close()
+	if _, err := newTestParser().GetNewSegments(context.Background(), server.URL+"/loop.m3u8", nil, 5); err == nil || !strings.Contains(err.Error(), "recursion depth") {
+		t.Fatalf("err = %v, want recursion depth error", err)
+	}
+	if got := atomic.LoadInt32(&hits); got > maxMasterDepth+1 {
+		t.Fatalf("requests = %d, want <= %d", got, maxMasterDepth+1)
+	}
+}

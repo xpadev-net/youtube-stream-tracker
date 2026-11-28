@@ -33,6 +33,9 @@ const (
 	// maxManifestBytes caps the body read for a manifest/MPD. Real playlists
 	// are a few tens of KiB; this only guards against hostile/broken servers.
 	maxManifestBytes = 2 * 1024 * 1024
+	// maxMasterDepth bounds master->variant redirection (guards against
+	// self-referencing master playlists).
+	maxMasterDepth = 4
 )
 
 // Parser handles manifest parsing.
@@ -92,7 +95,7 @@ func (p *Parser) GetLatestSegment(ctx context.Context, manifestURL string) (*Seg
 
 // getLatestHLSSegment retrieves the latest segment from an HLS manifest.
 func (p *Parser) getLatestHLSSegment(ctx context.Context, manifestURL string) (*Segment, error) {
-	mediapl, baseURL, err := p.fetchHLSMediaPlaylist(ctx, manifestURL)
+	mediapl, baseURL, err := p.fetchHLSMediaPlaylist(ctx, manifestURL, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -101,7 +104,10 @@ func (p *Parser) getLatestHLSSegment(ctx context.Context, manifestURL string) (*
 
 // fetchHLSMediaPlaylist fetches the media playlist for manifestURL. When the
 // URL points at a master playlist, the lowest bandwidth variant is followed.
-func (p *Parser) fetchHLSMediaPlaylist(ctx context.Context, manifestURL string) (*m3u8.MediaPlaylist, *url.URL, error) {
+func (p *Parser) fetchHLSMediaPlaylist(ctx context.Context, manifestURL string, depth int) (*m3u8.MediaPlaylist, *url.URL, error) {
+	if depth > maxMasterDepth {
+		return nil, nil, fmt.Errorf("max master->media recursion depth exceeded")
+	}
 	req, err := http.NewRequestWithContext(ctx, "GET", manifestURL, nil)
 	if err != nil {
 		return nil, nil, fmt.Errorf("create request: %w", err)
@@ -148,7 +154,7 @@ func (p *Parser) fetchHLSMediaPlaylist(ctx context.Context, manifestURL string) 
 			return nil, nil, fmt.Errorf("resolve variant URL: %w", err)
 		}
 
-		return p.fetchHLSMediaPlaylist(ctx, mediaURL)
+		return p.fetchHLSMediaPlaylist(ctx, mediaURL, depth+1)
 	default:
 		return nil, nil, fmt.Errorf("unknown playlist type")
 	}
@@ -182,7 +188,7 @@ func (p *Parser) GetNewSegments(ctx context.Context, manifestURL string, after *
 		return selectNewSegments([]*Segment{seg}, after, maxSegments), nil
 	}
 
-	mediapl, baseURL, err := p.fetchHLSMediaPlaylist(ctx, manifestURL)
+	mediapl, baseURL, err := p.fetchHLSMediaPlaylist(ctx, manifestURL, 0)
 	if err != nil {
 		return nil, err
 	}
