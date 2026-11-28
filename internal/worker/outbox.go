@@ -96,6 +96,13 @@ func (w *Worker) deliverFromOutbox(job *outboxJob) bool {
 		case <-timer.C:
 		}
 
+		if time.Since(job.enqueued) >= w.webhookRetryMaxAge {
+			log.Error("webhook event expired before delivery; dropping",
+				zap.String("event_type", string(job.eventType)),
+				zap.Duration("age", time.Since(job.enqueued)),
+			)
+			return false
+		}
 		result := w.webhookSender.Send(w.outboxCtx, w.cfg.WebhookURL, job.payload)
 		if result.Success {
 			log.Info("webhook delivered after retry",

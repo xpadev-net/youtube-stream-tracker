@@ -229,11 +229,15 @@ func (c *Client) GetManifestURL(ctx context.Context, streamURL string) (string, 
 
 	args = append(args, "--", streamURL)
 
-	stdout, _, err := c.run(ctx, c.ytdlpPath, args)
+	stdout, stderr, err := c.run(ctx, c.ytdlpPath, args)
 	if err != nil {
 		// Try streamlink as fallback (unless the caller's context is done)
 		if ctx.Err() != nil {
 			return "", ctx.Err()
+		}
+		// A deleted/private video cannot be fixed by another extractor.
+		if isPermanentStderr(stderr) {
+			return "", fmt.Errorf("yt-dlp failed: %w: %v (stderr: %s)", ErrPermanent, err, stderr)
 		}
 		return c.getManifestURLWithStreamlink(ctx, streamURL)
 	}

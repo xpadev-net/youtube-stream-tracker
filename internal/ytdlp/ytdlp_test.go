@@ -151,3 +151,19 @@ func TestGetStreamInfo_TransientErrorIsNotPermanent(t *testing.T) {
 		t.Fatalf("err = %v, want non-permanent error", err)
 	}
 }
+
+func TestGetManifestURL_PermanentErrorSkipsFallback(t *testing.T) {
+	dir := t.TempDir()
+	yaf := filepath.Join(dir, "yargs")
+	saf := filepath.Join(dir, "sargs")
+	yt := fakeBin(t, dir, "yt-dlp", yaf, `echo "ERROR: Private video. Sign in" >&2; exit 1`)
+	sl := fakeBin(t, dir, "streamlink", saf, `echo https://sl/x.m3u8`)
+	c := NewClient(yt, sl, "", "")
+	_, err := c.GetManifestURL(context.Background(), "https://www.youtube.com/watch?v=abc")
+	if !IsPermanentError(err) {
+		t.Fatalf("err = %v, want permanent error", err)
+	}
+	if _, statErr := os.Stat(saf); statErr == nil {
+		t.Fatalf("streamlink must not be tried for a permanent error")
+	}
+}

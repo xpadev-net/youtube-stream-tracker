@@ -281,3 +281,43 @@ func TestSegmentErrorPermanentLookupEndsInError(t *testing.T) {
 		t.Fatalf("expected error state with fatal error")
 	}
 }
+
+// A failed liveness check before the first alert must not swallow the alert.
+func TestSegmentErrorAlertSurvivesFailedLivenessCheck(t *testing.T) {
+	sender := &captureWebhookSender{}
+	yt := &stubYtDlpClient{err: errors.New("network")}
+	w := newFastRetryWorker(sender, &spyCallbackClient{}, yt)
+	past := time.Now().Add(-2 * time.Minute)
+	w.segmentErrorStart = &past
+
+	if done := w.handleSegmentError(context.Background(), errors.New("boom")); done {
+		t.Fatalf("must not finish on a failed liveness check")
+	}
+	if len(sender.calls) != 0 {
+		t.Fatalf("no alert expected yet")
+	}
+
+	yt.err = nil
+	yt.isLive = true
+	w.mu.Lock()
+	w.segmentErrorChecked = time.Now().Add(-segmentAlertRetryInterval - time.Second)
+	w.mu.Unlock()
+	w.handleSegmentError(context.Background(), errors.New("boom"))
+	if len(sender.calls) != 1 || sender.calls[0].EventType != webhook.EventAlertSegmentError {
+		t.Fatalf("expected segment_error alert after liveness recovered, got %v", sender.calls)
+	}
+}
+
+func TestWebhookOutboxDropsExpiredEventsWithoutSending(t *testing.T) {
+	sender := &flakyWebhookSender{failFirst: 1}
+	w := newFastRetryWorker(sender, &spyCallbackClient{}, &stubYtDlpClient{})
+	w.webhookRetryMaxAge = time.Millisecond
+
+	w.sendWebhook(context.Background(), webhook.EventStreamStarted, nil) // fails, queued
+	time.Sleep(5 * time.Millisecond)
+	w.drainWebhooks(5 * time.Second)
+
+	if got := sender.events(); len(got) != 0 {
+		t.Fatalf("expired event must not be delivered, got %v", got)
+	}
+}

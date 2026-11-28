@@ -93,6 +93,7 @@ type Worker struct {
 	segmentErrorStart   *time.Time
 	segmentErrorSent    bool
 	segmentErrorChecked time.Time
+	segmentAlertSent    bool  // alert.segment_error was sent for the current error run
 	fatalErr            error // set when a helper decided the monitor must end in error
 	lastLiveCheck       time.Time
 	lastSegmentInfo     *manifest.Segment
@@ -855,18 +856,23 @@ func (w *Worker) handleSegmentError(ctx context.Context, err error) bool {
 		now := time.Now()
 		w.segmentErrorStart = &now
 		w.segmentErrorSent = false
+		w.segmentAlertSent = false
 		w.segmentErrorChecked = time.Time{}
 	}
 
 	// Alert once after 60s of errors, then keep re-checking whether the stream
 	// is still live every segmentErrorRecheckInterval while errors persist, so
 	// a stream that ended during the outage is not monitored forever.
-	alertDue := time.Since(*w.segmentErrorStart) >= 60*time.Second && !w.segmentErrorSent
-	recheckDue := w.segmentErrorSent && time.Since(w.segmentErrorChecked) >= segmentErrorRecheckInterval
+	// If the liveness check itself fails before the alert went out, retry it
+	// soon (segmentAlertRetryInterval) rather than waiting for the long recheck.
+	sinceChecked := time.Since(w.segmentErrorChecked)
+	alertDue := time.Since(*w.segmentErrorStart) >= 60*time.Second && !w.segmentAlertSent &&
+		sinceChecked >= segmentAlertRetryInterval
+	recheckDue := w.segmentAlertSent && sinceChecked >= segmentErrorRecheckInterval
 	if alertDue || recheckDue {
-		firstAlert := !w.segmentErrorSent
 		w.segmentErrorSent = true
 		w.segmentErrorChecked = time.Now()
+		sendAlert := !w.segmentAlertSent
 		w.mu.Unlock()
 
 		isLive, _, checkErr := w.ytdlpClient.IsStreamLive(ctx, w.cfg.StreamURL)
@@ -889,7 +895,10 @@ func (w *Worker) handleSegmentError(ctx context.Context, err error) bool {
 			return true
 		}
 
-		if firstAlert {
+		if sendAlert {
+			w.mu.Lock()
+			w.segmentAlertSent = true
+			w.mu.Unlock()
 			w.sendWebhook(ctx, webhook.EventAlertSegmentError, map[string]interface{}{
 				"error":        err.Error(),
 				"duration_sec": 60,
@@ -907,6 +916,7 @@ func (w *Worker) clearSegmentError() {
 	w.mu.Lock()
 	w.segmentErrorStart = nil
 	w.segmentErrorSent = false
+	w.segmentAlertSent = false
 	w.mu.Unlock()
 }
 

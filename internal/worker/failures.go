@@ -27,6 +27,10 @@ const (
 	// segmentErrorRecheckInterval is how often liveness is re-checked while
 	// segment errors persist after the alert was sent.
 	segmentErrorRecheckInterval = 5 * time.Minute
+
+	// segmentAlertRetryInterval is how soon a failed liveness check is retried
+	// while the segment-error alert has not been sent yet.
+	segmentAlertRetryInterval = 30 * time.Second
 )
 
 // failureTracker counts consecutive failures of one operation.
