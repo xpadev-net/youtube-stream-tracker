@@ -163,7 +163,7 @@ func NewWorkerWithDeps(
 		ytdlpClient = ytdlp.NewClient(cfg.YtDlpPath, cfg.StreamlinkPath, cfg.HTTPProxy, cfg.HTTPSProxy)
 	}
 	if manifestParser == nil {
-		manifestParser = manifest.NewParserWithLimit(cfg.ManifestFetchTimeout, cfg.SegmentFetchTimeout, cfg.SegmentMaxBytes)
+		manifestParser = manifest.NewParserWithLimit(cfg.ManifestFetchTimeout, cfg.SegmentFetchTimeout, cfg.SegmentMaxBytes, cfg.ManifestMaxBytes)
 	}
 	if analyzer == nil {
 		analyzer = ffmpeg.NewAnalyzer(cfg.FFmpegPath, cfg.FFprobePath, "/tmp/segments", cfg.SilenceDBThreshold)

@@ -61,6 +61,8 @@ func main() {
 
 		WorkerHTTPProxy:  cfg.WorkerHTTPProxy,
 		WorkerHTTPSProxy: cfg.WorkerHTTPSProxy,
+
+		WorkerManifestMaxBytes: cfg.WorkerManifestMaxBytes,
 	})
 	if err != nil {
 		log.Fatal("failed to create k8s client", zap.Error(err))

@@ -225,3 +225,22 @@ func TestCreateWorkerPodProxyEnv(t *testing.T) {
 		t.Error("HTTP_PROXY must not be set without configuration")
 	}
 }
+
+func TestCreateWorkerPodManifestMaxBytesEnv(t *testing.T) {
+	c := &Client{clientset: fake.NewSimpleClientset(), namespace: "default", workerImage: "w", workerTag: "latest", workerManifestMaxBytes: 33554432}
+	pod, err := c.CreateWorkerPod(context.Background(), CreatePodParams{MonitorID: "mon-1", OwnerName: "mon-1", OwnerUID: "u"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := envMap(pod)["MANIFEST_MAX_BYTES"]; got != "33554432" {
+		t.Errorf("MANIFEST_MAX_BYTES = %q", got)
+	}
+	c2 := &Client{clientset: fake.NewSimpleClientset(), namespace: "default", workerImage: "w", workerTag: "latest"}
+	pod2, err := c2.CreateWorkerPod(context.Background(), CreatePodParams{MonitorID: "mon-2", OwnerName: "mon-2", OwnerUID: "u"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := envMap(pod2)["MANIFEST_MAX_BYTES"]; ok {
+		t.Error("MANIFEST_MAX_BYTES must not be set without configuration")
+	}
+}

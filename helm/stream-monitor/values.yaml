@@ -58,6 +58,10 @@ worker:
     requests:
       cpu: 200m
       memory: 256Mi
+  # Max bytes of an HLS/DASH manifest body a worker reads (MANIFEST_MAX_BYTES).
+  # Long YouTube lives (12h DVR) produce multi-MiB playlists. 0 = worker
+  # default (16 MiB). Memory limit above must cover several times this size.
+  manifestMaxBytes: 0
 
 # NetworkPolicy for worker pods (opt-in; requires a CNI that enforces it).
 # Workers process untrusted media, so egress is limited to DNS, the gateway

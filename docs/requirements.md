@@ -1362,6 +1362,8 @@ stream-monitor/
 | `GATEWAY_RECONCILE_TIMEOUT`  | 起動時再整合のタイムアウト（デフォルト: 30秒）    | -    |
 | `SCHEDULE_LEAD_TIME`         | `scheduled_start_time` の何前に予約へ Worker Pod を作成するか（Go duration、デフォルト: 10m） | -    |
 | `TERMINAL_RETENTION`         | 終端フェーズ（completed/stopped/error）の StreamMonitor を `status.phaseTransitionTime` から何時間保持するか（Go duration、デフォルト: 168h、`0` で自動削除を無効化。`phaseTransitionTime` 不明の旧 CR は GC の初回観測時刻を記録し、そこから保持期間後に削除） | -    |
+| `WORKER_MANIFEST_MAX_BYTES`  | Gateway 用: Worker Pod に `MANIFEST_MAX_BYTES` として注入する manifest 本文の上限バイト数（未設定/0 なら Worker 既定の 16 MiB。Helm では `worker.manifestMaxBytes`）。12時間 DVR の長時間ライブは HLS プレイリストが約 3 MB になるため、旧上限 2 MiB では超過する | -    |
+| `MANIFEST_MAX_BYTES`         | Worker 用: HLS/DASH manifest 本文の読み取り上限（バイト、正の整数、デフォルト: 16777216＝16 MiB）。超過すると `manifest exceeds max size` エラーになる。解析 1 回あたり約 30 ms / 30 MB 程度（9,000 セグメントの場合） | -    |
 
 ### 14.3 RBAC設定
 

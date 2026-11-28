@@ -30,9 +30,11 @@ type Segment struct {
 
 const (
 	defaultMaxSegmentBytes = 10 * 1024 * 1024
-	// maxManifestBytes caps the body read for a manifest/MPD. Real playlists
-	// are a few tens of KiB; this only guards against hostile/broken servers.
-	maxManifestBytes = 2 * 1024 * 1024
+	// DefaultMaxManifestBytes caps the body read for a manifest/MPD. Live
+	// YouTube HLS media playlists with a long DVR window (up to ~12h) reach
+	// several MiB, so the default leaves generous headroom; the cap only
+	// guards against hostile/broken servers. Configurable via MANIFEST_MAX_BYTES.
+	DefaultMaxManifestBytes = 16 * 1024 * 1024
 	// maxMasterDepth bounds master->variant redirection (guards against
 	// self-referencing master playlists).
 	maxMasterDepth = 4
@@ -46,35 +48,47 @@ type Parser struct {
 	// can be several MiB over a slow link).
 	segmentClient   *http.Client
 	maxSegmentBytes int64
+	// maxManifestBytes caps the manifest body read (0 = DefaultMaxManifestBytes).
+	maxManifestBytes int64
 }
 
 // NewParser creates a new manifest parser that uses the same timeout for
 // manifests and segments.
 func NewParser(timeout time.Duration) *Parser {
-	return NewParserWithLimit(timeout, timeout, defaultMaxSegmentBytes)
+	return NewParserWithLimit(timeout, timeout, defaultMaxSegmentBytes, DefaultMaxManifestBytes)
 }
 
 // NewParserWithLimit creates a manifest parser with separate manifest and
-// segment fetch timeouts and a segment size limit.
-func NewParserWithLimit(manifestTimeout, segmentTimeout time.Duration, maxSegmentBytes int64) *Parser {
+// segment fetch timeouts and segment/manifest size limits (non-positive limits
+// fall back to the defaults).
+func NewParserWithLimit(manifestTimeout, segmentTimeout time.Duration, maxSegmentBytes, maxManifestBytes int64) *Parser {
 	if maxSegmentBytes <= 0 {
 		maxSegmentBytes = defaultMaxSegmentBytes
+	}
+	if maxManifestBytes <= 0 {
+		maxManifestBytes = DefaultMaxManifestBytes
 	}
 	return &Parser{
 		httpClient:      validation.NewSafeHTTPClient(manifestTimeout),
 		segmentClient:   validation.NewSafeHTTPClient(segmentTimeout),
 		maxSegmentBytes: maxSegmentBytes,
+
+		maxManifestBytes: maxManifestBytes,
 	}
 }
 
-// readManifestBody reads at most maxManifestBytes of body.
-func readManifestBody(body io.Reader) ([]byte, error) {
-	data, err := io.ReadAll(io.LimitReader(body, maxManifestBytes+1))
+// readManifestBody reads at most p.maxManifestBytes of body.
+func (p *Parser) readManifestBody(body io.Reader) ([]byte, error) {
+	limit := p.maxManifestBytes
+	if limit <= 0 {
+		limit = DefaultMaxManifestBytes
+	}
+	data, err := io.ReadAll(io.LimitReader(body, limit+1))
 	if err != nil {
 		return nil, fmt.Errorf("read manifest: %w", err)
 	}
-	if len(data) > maxManifestBytes {
-		return nil, fmt.Errorf("manifest exceeds max size of %d bytes", maxManifestBytes)
+	if int64(len(data)) > limit {
+		return nil, fmt.Errorf("manifest exceeds max size of %d bytes", limit)
 	}
 	return data, nil
 }
@@ -123,7 +137,7 @@ func (p *Parser) fetchHLSMediaPlaylist(ctx context.Context, manifestURL string, 
 		return nil, nil, fmt.Errorf("manifest fetch failed with status %d", resp.StatusCode)
 	}
 
-	body, err := readManifestBody(resp.Body)
+	body, err := p.readManifestBody(resp.Body)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -305,7 +319,7 @@ func (p *Parser) getLatestDASHSegment(ctx context.Context, manifestURL string) (
 	}
 
 	var mpd dashMPD
-	body, err := readManifestBody(resp.Body)
+	body, err := p.readManifestBody(resp.Body)
 	if err != nil {
 		return nil, err
 	}

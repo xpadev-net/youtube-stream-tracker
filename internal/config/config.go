@@ -44,14 +44,17 @@ type GatewayConfig struct {
 	// HTTP_PROXY / HTTPS_PROXY (used by yt-dlp/streamlink). They are
 	// deliberately NOT the gateway's own HTTP_PROXY/HTTPS_PROXY so that the
 	// gateway's Kubernetes API traffic is never routed through the proxy.
-	WorkerHTTPProxy   string
-	WorkerHTTPSProxy  string
-	InCluster         bool
-	KubeConfigPath    string
-	MaxMonitors       int
-	ReconcileOnBoot   bool
-	ReconcileTimeout  time.Duration
-	ReconcileInterval time.Duration
+	WorkerHTTPProxy  string
+	WorkerHTTPSProxy string
+	// WorkerManifestMaxBytes, when > 0, is injected into worker Pods as
+	// MANIFEST_MAX_BYTES (worker default 16 MiB).
+	WorkerManifestMaxBytes int64
+	InCluster              bool
+	KubeConfigPath         string
+	MaxMonitors            int
+	ReconcileOnBoot        bool
+	ReconcileTimeout       time.Duration
+	ReconcileInterval      time.Duration
 	// ScheduleLeadTime is how far ahead of scheduled_start_time a reservation
 	// is promoted to a Pod-backed monitor.
 	ScheduleLeadTime time.Duration
@@ -90,12 +93,14 @@ type WorkerConfig struct {
 	ManifestRefreshInterval    time.Duration
 	SegmentFetchTimeout        time.Duration
 	SegmentMaxBytes            int64
-	AnalysisInterval           time.Duration
-	BlackoutThreshold          time.Duration
-	SilenceThreshold           time.Duration
-	SilenceDBThreshold         float64
-	DelayThreshold             time.Duration
-	Metadata                   json.RawMessage
+	// ManifestMaxBytes caps the manifest/MPD body read (MANIFEST_MAX_BYTES).
+	ManifestMaxBytes   int64
+	AnalysisInterval   time.Duration
+	BlackoutThreshold  time.Duration
+	SilenceThreshold   time.Duration
+	SilenceDBThreshold float64
+	DelayThreshold     time.Duration
+	Metadata           json.RawMessage
 
 	// Webhook
 	WebhookURL        string
@@ -139,6 +144,7 @@ func LoadGatewayConfig() (*GatewayConfig, error) {
 		WorkerImageTag:                    getEnv("WORKER_IMAGE_TAG", "latest"),
 		WorkerHTTPProxy:                   getEnv("WORKER_HTTP_PROXY", ""),
 		WorkerHTTPSProxy:                  getEnv("WORKER_HTTPS_PROXY", ""),
+		WorkerManifestMaxBytes:            l.int64Min("WORKER_MANIFEST_MAX_BYTES", 0, 0),
 		InCluster:                         l.boolean("IN_CLUSTER", false),
 		KubeConfigPath:                    getEnv("KUBECONFIG", ""),
 		MaxMonitors:                       l.intRange("MAX_MONITORS", 50, 1, math.MaxInt32),
@@ -198,6 +204,7 @@ func LoadWorkerConfig() (*WorkerConfig, error) {
 		ManifestRefreshInterval:    l.duration("MANIFEST_REFRESH_INTERVAL", 30*time.Second, 1),
 		SegmentFetchTimeout:        l.duration("SEGMENT_FETCH_TIMEOUT", 30*time.Second, 1),
 		SegmentMaxBytes:            l.int64Min("SEGMENT_MAX_BYTES", 10*1024*1024, 1),
+		ManifestMaxBytes:           l.int64Min("MANIFEST_MAX_BYTES", 16*1024*1024, 1),
 		AnalysisInterval:           l.duration("ANALYSIS_INTERVAL", 10*time.Second, 1),
 		BlackoutThreshold:          l.duration("BLACKOUT_THRESHOLD", 5*time.Second, 1),
 		SilenceThreshold:           l.duration("SILENCE_THRESHOLD", 5*time.Second, 1),
@@ -263,6 +270,9 @@ func LoadWorkerConfig() (*WorkerConfig, error) {
 	}
 	if cfg.SegmentMaxBytes <= 0 {
 		return nil, fmt.Errorf("SEGMENT_MAX_BYTES must be positive")
+	}
+	if cfg.ManifestMaxBytes <= 0 {
+		return nil, fmt.Errorf("MANIFEST_MAX_BYTES must be positive")
 	}
 
 	return cfg, nil
