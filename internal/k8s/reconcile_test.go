@@ -273,3 +273,19 @@ func TestReconcileStartupAbandonedReservationHandledOnce(t *testing.T) {
 		t.Error("Pod of abandoned reservation was not deleted")
 	}
 }
+
+func TestStopAbandonedReservationsSkipsPromotionInFlight(t *testing.T) {
+	now := time.Now()
+	past := now.Add(-time.Hour)
+	r := &Reconciler{timeout: time.Second}
+	done := r.MarkPromoting("a")
+	defer done()
+	tr := &fakeTransitioner{live: map[string]model.MonitorStatus{"a": model.StatusScheduled}}
+	pods := &fakePodDeleter{}
+
+	got := r.stopAbandonedReservations(context.Background(), []*model.Monitor{reservationMonitor("a", model.StatusScheduled, &past)}, tr, pods, now, &ReconcileResult{})
+
+	if got["a"] || len(tr.calls) != 0 || len(pods.deleted) != 0 {
+		t.Errorf("promotion in flight must be skipped: stopped=%v calls=%v deleted=%v", got["a"], tr.calls, pods.deleted)
+	}
+}

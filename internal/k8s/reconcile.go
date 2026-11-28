@@ -399,6 +399,14 @@ func (r *Reconciler) stopAbandonedReservations(ctx context.Context, monitors []*
 		if end == nil || !now.After(end.Add(r.timeout)) {
 			continue
 		}
+		// A promotion in flight (Pod being created by the schedule promoter)
+		// must finish first; stopping now could be followed by a new worker.
+		// Races with a promotion that starts after this check are resolved
+		// by the conditional phase transition below: whichever write lands
+		// first wins and the other sees a phase mismatch.
+		if _, inFlight := r.promoting.Load(m.ID); inFlight {
+			continue
+		}
 
 		updated, err := transitioner.StopExpiredReservation(ctx, m.ID, m.Status, now, r.timeout)
 		if err != nil {
