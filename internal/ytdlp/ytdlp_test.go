@@ -129,3 +129,25 @@ func TestHangingYtdlpTimesOut(t *testing.T) {
 		t.Fatal("took too long")
 	}
 }
+
+func TestGetStreamInfo_PermanentError(t *testing.T) {
+	dir := t.TempDir()
+	bin := fakeBin(t, dir, "yt-dlp", filepath.Join(dir, "args"),
+		`echo "ERROR: [youtube] abc: Video unavailable. This video has been removed" >&2; exit 1`)
+	c := NewClient(bin, "streamlink", "", "")
+	_, err := c.GetStreamInfo(context.Background(), "https://www.youtube.com/watch?v=abc")
+	if !IsPermanentError(err) {
+		t.Fatalf("err = %v, want permanent error", err)
+	}
+}
+
+func TestGetStreamInfo_TransientErrorIsNotPermanent(t *testing.T) {
+	dir := t.TempDir()
+	bin := fakeBin(t, dir, "yt-dlp", filepath.Join(dir, "args"),
+		`echo "ERROR: Unable to download webpage: connection reset" >&2; exit 1`)
+	c := NewClient(bin, "streamlink", "", "")
+	_, err := c.GetStreamInfo(context.Background(), "https://www.youtube.com/watch?v=abc")
+	if err == nil || IsPermanentError(err) {
+		t.Fatalf("err = %v, want non-permanent error", err)
+	}
+}
