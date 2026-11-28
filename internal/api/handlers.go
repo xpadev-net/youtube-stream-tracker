@@ -170,7 +170,7 @@ func (h *Handler) CreateMonitor(c *gin.Context) {
 	// created now; the SchedulePromoter promotes it once the start time is
 	// within scheduleLeadTime. Otherwise behavior is unchanged.
 	initialPhase := model.StatusInitializing
-	deferPodCreation := config.ScheduledStartTime != nil && config.ScheduledStartTime.Sub(time.Now()) > h.scheduleLeadTime
+	deferPodCreation := shouldDeferPodCreation(config, time.Now(), h.scheduleLeadTime)
 	if deferPodCreation {
 		initialPhase = model.StatusScheduled
 	}
@@ -715,6 +715,13 @@ func (h *Handler) PatchMonitor(c *gin.Context) {
 		Status:    string(updated.Status),
 		CreatedAt: updated.CreatedAt.Format(time.RFC3339),
 	})
+}
+
+// shouldDeferPodCreation reports whether a new monitor is a reservation: it
+// has a scheduled_start_time further than leadTime from now, so no worker
+// Pod is created until the SchedulePromoter promotes it.
+func shouldDeferPodCreation(cfg model.MonitorConfig, now time.Time, leadTime time.Duration) bool {
+	return cfg.ScheduledStartTime != nil && cfg.ScheduledStartTime.Sub(now) > leadTime
 }
 
 func applyConfigOverrides(base model.MonitorConfig, overrides *MonitorConfigRequest) model.MonitorConfig {
