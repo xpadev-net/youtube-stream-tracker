@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"go.uber.org/zap"
+	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 
 	"github.com/xpadev-net/youtube-stream-tracker/internal/k8s/store"
 	"github.com/xpadev-net/youtube-stream-tracker/internal/log"
@@ -348,7 +349,20 @@ func (r *Reconciler) CreateMonitorPod(ctx context.Context, monitor *model.Monito
 
 	pod, err := r.k8sClient.CreateWorkerPod(ctx, params)
 	if err != nil {
-		return fmt.Errorf("create worker pod: %w", err)
+		if !k8serrors.IsAlreadyExists(err) {
+			return fmt.Errorf("create worker pod: %w", err)
+		}
+		// The Pod name is deterministic, so AlreadyExists means an earlier
+		// attempt created it (e.g. its response was lost). Adopt it instead
+		// of failing, so a retry can finish the promotion.
+		existing, getErr := r.k8sClient.GetWorkerPod(ctx, monitor.ID)
+		if getErr != nil {
+			return fmt.Errorf("get existing worker pod: %w", getErr)
+		}
+		if existing == nil {
+			return fmt.Errorf("create worker pod: %w", err)
+		}
+		pod = existing
 	}
 
 	// Update podName status
