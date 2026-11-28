@@ -6,9 +6,17 @@ metadata:
     {{- include "stream-monitor.labels" . | nindent 4 }}
 data:
   MAX_MONITORS: {{ .Values.monitoring.maxMonitors | quote }}
-  GATEWAY_RECONCILE_TIMEOUT: {{ .Values.monitoring.reconcileTimeout | quote }}
-  RECONCILE_TIMEOUT: {{ .Values.monitoring.reconcileTimeout | quote }}
+  {{- /* reconcileTimeout may be a bare number of seconds (legacy) or a Go duration string */}}
+  {{- $reconcileTimeout := .Values.monitoring.reconcileTimeout }}
+  {{- if or (kindIs "float64" $reconcileTimeout) (kindIs "int" $reconcileTimeout) (kindIs "int64" $reconcileTimeout) }}
+  {{- $reconcileTimeout = printf "%ds" (int $reconcileTimeout) }}
+  {{- end }}
+  GATEWAY_RECONCILE_TIMEOUT: {{ $reconcileTimeout | quote }}
+  RECONCILE_TIMEOUT: {{ $reconcileTimeout | quote }}
   SCHEDULE_LEAD_TIME: {{ .Values.monitoring.scheduleLeadTime | default "10m" | quote }}
+  {{- if .Values.gateway.trustedProxies }}
+  TRUSTED_PROXIES: {{ .Values.gateway.trustedProxies | quote }}
+  {{- end }}
   RECONCILIATION_WEBHOOK_URL: {{ .Values.monitoring.reconciliationWebhookUrl | quote }}
   WORKER_IMAGE: {{ .Values.worker.image.repository | quote }}
   WORKER_IMAGE_TAG: {{ .Values.worker.image.tag | quote }}
