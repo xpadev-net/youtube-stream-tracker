@@ -165,6 +165,11 @@ func main() {
 
 	// Create router
 	router := gin.New()
+	// Trust no proxy unless TRUSTED_PROXIES says so; otherwise a client could
+	// spoof X-Forwarded-For to evade rate limiting and forge logged IPs.
+	if err := router.SetTrustedProxies(cfg.TrustedProxies); err != nil {
+		log.Fatal("invalid TRUSTED_PROXIES", zap.Error(err))
+	}
 	router.Use(gin.Recovery())
 	router.Use(requestLogger())
 
@@ -193,10 +198,11 @@ func main() {
 
 	// Create HTTP server
 	srv := &http.Server{
-		Addr:         fmt.Sprintf(":%d", cfg.Port),
-		Handler:      router,
-		ReadTimeout:  cfg.ReadTimeout,
-		WriteTimeout: cfg.WriteTimeout,
+		Addr:              fmt.Sprintf(":%d", cfg.Port),
+		Handler:           router,
+		ReadTimeout:       cfg.ReadTimeout,
+		ReadHeaderTimeout: cfg.ReadHeaderTimeout,
+		WriteTimeout:      cfg.WriteTimeout,
 	}
 
 	// Start server in a goroutine

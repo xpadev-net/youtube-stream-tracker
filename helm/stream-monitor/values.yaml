@@ -10,6 +10,11 @@ gateway:
   service:
     type: ClusterIP
     port: 8080
+  # Comma-separated IPs/CIDRs of reverse proxies / ingress controllers whose
+  # X-Forwarded-For header is trusted (TRUSTED_PROXIES). Empty = trust none, so
+  # the client IP is the TCP peer address. Set this when behind an ingress so
+  # per-client rate limiting sees the real client IP, e.g. "10.0.0.0/8".
+  trustedProxies: ""
   resources:
     limits:
       cpu: 500m
@@ -80,7 +85,7 @@ serviceAccount:
 monitoring:
   # Maximum number of concurrent monitors
   maxMonitors: 50
-  # Reconciliation timeout in seconds
+  # Reconciliation timeout (Go duration such as "30s"; a bare number is treated as seconds)
   reconcileTimeout: 30
   # How far ahead of scheduled_start_time a reservation gets its worker Pod (Go duration)
   scheduleLeadTime: "10m"
