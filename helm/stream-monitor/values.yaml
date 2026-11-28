@@ -19,8 +19,15 @@ gateway:
   # the client IP is the TCP peer address. Set this when behind an ingress so
   # per-client rate limiting sees the real client IP, e.g. "10.0.0.0/8".
   trustedProxies: ""
+  # Value of the gateway's ENVIRONMENT variable. Keep "production" for real
+  # deployments; only the kind e2e suite sets another value (e.g. "e2e").
+  environment: production
   # Extra environment variables for the gateway container (list of EnvVar).
   # Used by the kind e2e suite; leave empty in production.
+  # UNSAFE_ALLOW_PRIVATE_OUTBOUND=true disables the private/loopback address
+  # checks on webhook and stream URLs (e2e only). It is refused by the chart
+  # (helm fail) and by the gateway itself (startup abort) when
+  # ENVIRONMENT=production.
   extraEnv: []
   # Workers receive a per-monitor token derived from the internal API key.
   # Default false: the gateway rejects the master internal key on the internal

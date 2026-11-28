@@ -179,7 +179,106 @@ func TestFinalStatusReportedWithFreshContextAfterShutdown(t *testing.T) {
 
 	cb.mu.Lock()
 	defer cb.mu.Unlock()
-	if len(cb.statuses) != 1 || cb.statuses[0] != model.StatusError || cb.ctxErrs[0] != nil {
-		t.Fatalf("statuses=%v ctxErrs=%v, want one error report with a live ctx", cb.statuses, cb.ctxErrs)
+	n := len(cb.statuses)
+	if n == 0 || cb.statuses[n-1] != model.StatusError {
+		t.Fatalf("statuses=%v, want the last report to be error", cb.statuses)
 	}
+	for i, err := range cb.ctxErrs {
+		if err != nil {
+			t.Fatalf("report %d (%v) used a cancelled ctx: %v", i, cb.statuses[i], err)
+		}
+	}
+}
+
+type phaseRecorder struct {
+	mu     sync.Mutex
+	phases []model.MonitorStatus
+}
+
+func (p *phaseRecorder) ReportStatus(ctx context.Context, monitorID string, status model.MonitorStatus, update *StatusUpdate) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.phases = append(p.phases, status)
+	return nil
+}
+
+func (p *phaseRecorder) got() []model.MonitorStatus {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]model.MonitorStatus(nil), p.phases...)
+}
+
+func assertPhases(t *testing.T, got []model.MonitorStatus, want ...model.MonitorStatus) {
+	t.Helper()
+	if len(got) != len(want) {
+		t.Fatalf("phases = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("phases = %v, want %v", got, want)
+		}
+	}
+}
+
+// While events are pending, a waiting monitor must leave the waiting phase
+// before draining so the abandoned-reservation stop cannot race the drain.
+func TestFinishTerminalLeavesWaitingBeforeDrain(t *testing.T) {
+	for _, final := range []model.MonitorStatus{model.StatusCompleted, model.StatusError} {
+		sender := &flakyWebhookSender{failFirst: 1 << 30}
+		rec := &phaseRecorder{}
+		w := newFastRetryWorker(sender, rec, &stubYtDlpClient{})
+		w.webhookRetryBase = 5 * time.Millisecond
+		w.terminalDrainTimeout = 50 * time.Millisecond
+
+		w.sendWebhook(context.Background(), webhook.EventMonitorError, nil)
+		w.finishTerminal(final)
+		w.finishTerminal(final) // idempotent
+		assertPhases(t, rec.got(), model.StatusMonitoring, final)
+	}
+}
+
+func TestFinishTerminalNoExtraPhaseWhenAlreadyMonitoring(t *testing.T) {
+	sender := &flakyWebhookSender{failFirst: 1 << 30}
+	rec := &phaseRecorder{}
+	w := newFastRetryWorker(sender, rec, &stubYtDlpClient{})
+	w.webhookRetryBase = 5 * time.Millisecond
+	w.terminalDrainTimeout = 50 * time.Millisecond
+
+	w.reportStatus(context.Background(), model.StatusMonitoring, nil)
+	w.sendWebhook(context.Background(), webhook.EventStreamEnded, nil)
+	w.finishTerminal(model.StatusCompleted)
+	assertPhases(t, rec.got(), model.StatusMonitoring, model.StatusCompleted)
+}
+
+func TestFinishTerminalNoPendingEventsReportsOnlyFinal(t *testing.T) {
+	rec := &phaseRecorder{}
+	w := newFastRetryWorker(&flakyWebhookSender{}, rec, &stubYtDlpClient{})
+	w.finishTerminal(model.StatusCompleted)
+	assertPhases(t, rec.got(), model.StatusCompleted)
+}
+
+type flakyPhaseRecorder struct {
+	phaseRecorder
+	failMonitoring int
+}
+
+func (p *flakyPhaseRecorder) ReportStatus(ctx context.Context, id string, st model.MonitorStatus, u *StatusUpdate) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.phases = append(p.phases, st)
+	if st == model.StatusMonitoring && p.failMonitoring > 0 {
+		p.failMonitoring--
+		return context.DeadlineExceeded
+	}
+	return nil
+}
+
+func TestFinishTerminalRetriesLeavingWaiting(t *testing.T) {
+	rec := &flakyPhaseRecorder{failMonitoring: 2}
+	w := newFastRetryWorker(&flakyWebhookSender{failFirst: 1 << 30}, rec, &stubYtDlpClient{})
+	w.webhookRetryBase = 5 * time.Millisecond
+	w.terminalDrainTimeout = 50 * time.Millisecond
+	w.sendWebhook(context.Background(), webhook.EventStreamEnded, nil)
+	w.finishTerminal(model.StatusCompleted)
+	assertPhases(t, rec.got(), model.StatusMonitoring, model.StatusMonitoring, model.StatusMonitoring, model.StatusCompleted)
 }

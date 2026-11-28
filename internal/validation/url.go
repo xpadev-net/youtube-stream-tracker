@@ -183,3 +183,13 @@ func isPrivateIP(ip net.IP) bool {
 	}
 	return false
 }
+
+// CheckPrivateOutboundAllowed refuses the combination of the unsafe
+// private-outbound override and a production environment. Callers should
+// abort startup on error.
+func CheckPrivateOutboundAllowed(environment string) error {
+	if PrivateOutboundForced() && environment == "production" {
+		return fmt.Errorf("%s=true is not allowed when ENVIRONMENT=production", AllowPrivateOutboundEnv)
+	}
+	return nil
+}

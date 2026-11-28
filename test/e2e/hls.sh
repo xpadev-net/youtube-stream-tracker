@@ -44,6 +44,7 @@ helm install "$RELEASE" helm/stream-monitor --namespace "$NS" \
   --set secrets.apiKey="$API_KEY" \
   --set secrets.internalApiKey=e2e-internal-key-0123456789 \
   --set secrets.webhookSigningKey=e2e-signing-key-0123456789 \
+  --set gateway.environment=e2e \
   --set 'gateway.extraEnv[0].name=UNSAFE_ALLOW_PRIVATE_OUTBOUND' \
   --set-string 'gateway.extraEnv[0].value=true' \
   --wait --timeout 3m

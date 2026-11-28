@@ -67,7 +67,7 @@ spec:
             - name: PORT
               value: "8080"
             - name: ENVIRONMENT
-              value: "production"
+              value: {{ .Values.gateway.environment | default "production" | quote }}
             - name: RECONCILE_ON_BOOT
               value: "true"
             - name: API_KEY
@@ -85,6 +85,11 @@ spec:
                 secretKeyRef:
                   name: {{ .Values.existingSecrets.apiKeys | default (printf "%s-secrets" (include "stream-monitor.fullname" .)) }}
                   key: {{ .Values.existingSecrets.webhookSigningKeyKey | default "webhook-signing-key" }}
+            {{- range .Values.gateway.extraEnv }}
+            {{- if and (hasPrefix "UNSAFE_" (.name | default "")) (eq ($.Values.gateway.environment | default "production") "production") }}
+            {{- fail (printf "gateway.extraEnv %s is not allowed when gateway.environment=production (kind e2e only)" .name) }}
+            {{- end }}
+            {{- end }}
             {{- with .Values.gateway.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}

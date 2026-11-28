@@ -83,6 +83,8 @@ type Worker struct {
 
 	// State
 	mu                  sync.Mutex
+	leftWaiting         bool // the gateway has recorded a phase beyond "waiting"
+	finalReported       bool // a terminal phase was reported to the gateway
 	state               State
 	streamStatus        model.StreamStatus
 	currentManifestURL  string
@@ -262,10 +264,10 @@ func (w *Worker) Run(ctx context.Context) error {
 			}
 		case StateCompleted:
 			log.Info("monitoring completed")
-			w.drainTerminal()
+			w.finishTerminal(model.StatusCompleted)
 			return nil
 		case StateError:
-			w.drainTerminal()
+			w.finishTerminal(model.StatusError)
 			return fmt.Errorf("worker in error state")
 		}
 	}
@@ -392,15 +394,7 @@ func (w *Worker) waitingMode(ctx context.Context) error {
 					"reason": info.LiveStatus,
 				})
 				w.setState(StateCompleted)
-				// Deliver stream.ended before reporting completed: the
-				// completed phase lets the Pod be reclaimed. While events
-				// are pending, leave the waiting phase so the gateway does
-				// not stop this monitor as an abandoned reservation.
-				if w.outboxPending() {
-					w.reportStatus(ctx, model.StatusMonitoring, &StatusUpdate{StreamStatus: string(model.StreamStatusEnded)})
-				}
-				w.drainTerminal()
-				w.reportFinalStatus(model.StatusCompleted)
+				w.finishTerminal(model.StatusCompleted)
 				return nil
 			}
 		}
@@ -427,6 +421,7 @@ func (w *Worker) claimMonitoring(ctx context.Context) {
 	for i := 0; i < attempts; i++ {
 		err := w.callbackClient.ReportStatus(ctx, w.cfg.MonitorID, model.StatusMonitoring, live)
 		if err == nil {
+			w.markLeftWaiting()
 			return
 		}
 		if w.handlePhaseRejected(err) {
@@ -518,8 +513,7 @@ func (w *Worker) monitoringMode(ctx context.Context) error {
 				if w.getState() == StateError {
 					return w.takeFatalErr()
 				}
-				w.drainTerminal()
-				w.reportFinalStatus(model.StatusCompleted)
+				w.finishTerminal(model.StatusCompleted)
 				return nil
 			}
 		} else {
@@ -1061,6 +1055,10 @@ func (w *Worker) reportStatus(ctx context.Context, status model.MonitorStatus, s
 			return
 		}
 		log.Warn("failed to report status to gateway", zap.Error(err))
+		return
+	}
+	if status != model.StatusWaiting {
+		w.markLeftWaiting()
 	}
 }
 
@@ -1095,7 +1093,9 @@ func (w *Worker) reportStatusUpdate(ctx context.Context) {
 			return
 		}
 		log.Warn("failed to report status update", zap.Error(err))
+		return
 	}
+	w.markLeftWaiting()
 }
 
 // getVideoHealth returns the current video health status. Callers must
@@ -1125,10 +1125,62 @@ func (w *Worker) transitionToError(ctx context.Context, reason string) {
 	w.sendWebhook(ctx, webhook.EventMonitorError, map[string]interface{}{
 		"reason": reason,
 	})
-	// Deliver monitor.error before reporting the error phase, which lets the
-	// Pod be reclaimed.
+	w.finishTerminal(model.StatusError)
+}
+
+func (w *Worker) leftWaitingNow() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.leftWaiting
+}
+
+func (w *Worker) markLeftWaiting() {
+	w.mu.Lock()
+	w.leftWaiting = true
+	w.mu.Unlock()
+}
+
+// finishTerminal is the single exit path for completed and error endings:
+// it delivers queued webhooks and then reports the terminal phase, once.
+//
+// A completed/error phase lets the Pod be reclaimed, so events are delivered
+// first. If the gateway still sees this monitor as "waiting" while events are
+// pending, leave the waiting phase first: the gateway's abandoned-reservation
+// stop applies only to waiting monitors, so a long drain could otherwise be
+// raced by that stop (Pod deleted, duplicate monitor.error).
+func (w *Worker) finishTerminal(status model.MonitorStatus) {
+	w.mu.Lock()
+	if w.finalReported {
+		w.mu.Unlock()
+		return
+	}
+	left := w.leftWaiting
+	stream := w.streamStatus
+	w.mu.Unlock()
+
+	if !left && w.outboxPending() {
+		// Retry so a transient gateway error does not leave the reservation
+		// exposed for the whole drain.
+		for i := 0; i < 3 && !w.leftWaitingNow(); i++ {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			err := w.callbackClient.ReportStatus(ctx, w.cfg.MonitorID, model.StatusMonitoring, &StatusUpdate{StreamStatus: string(stream)})
+			cancel()
+			if err == nil {
+				w.markLeftWaiting()
+				break
+			}
+			if w.handlePhaseRejected(err) {
+				break
+			}
+			log.Warn("failed to leave waiting phase before draining", zap.Int("attempt", i+1), zap.Error(err))
+			time.Sleep(time.Duration(i+1) * 200 * time.Millisecond)
+		}
+	}
 	w.drainTerminal()
-	w.reportFinalStatus(model.StatusError)
+	w.reportFinalStatus(status)
+	w.mu.Lock()
+	w.finalReported = true
+	w.mu.Unlock()
 }
 
 // reportFinalStatus reports a terminal phase with a fresh, bounded context:

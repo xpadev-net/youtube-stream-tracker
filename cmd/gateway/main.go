@@ -41,6 +41,9 @@ func main() {
 	if err != nil {
 		log.Fatal("failed to load configuration", zap.Error(err))
 	}
+	if err := validation.CheckPrivateOutboundAllowed(cfg.Environment); err != nil {
+		log.Fatal("refusing to start", zap.Error(err))
+	}
 
 	log.Info("configuration loaded",
 		zap.String("environment", cfg.Environment),
