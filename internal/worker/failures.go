@@ -42,7 +42,7 @@ const (
 type failureTracker struct {
 	count          int
 	invalidURL     int
-	since          time.Time
+	transientSince time.Time // start of the current run of non-permanent failures
 	permanentSince time.Time
 }
 
@@ -58,9 +58,6 @@ func (f *failureTracker) reset() { *f = failureTracker{} }
 // until their scheduled start.
 func (f *failureTracker) record(err error, window, base, maxWait time.Duration, permanentUntil func(since time.Time) time.Time) (time.Duration, error) {
 	now := time.Now()
-	if f.count == 0 {
-		f.since = now
-	}
 	f.count++
 	permanent := ytdlp.IsPermanentError(err)
 	if ytdlp.IsInvalidURLError(err) {
@@ -72,6 +69,8 @@ func (f *failureTracker) record(err error, window, base, maxWait time.Duration, 
 		f.invalidURL = 0
 	}
 	if permanent {
+		// The exempt private/unavailable wait must not age the generic window.
+		f.transientSince = time.Time{}
 		if f.permanentSince.IsZero() {
 			f.permanentSince = now
 		}
@@ -80,10 +79,13 @@ func (f *failureTracker) record(err error, window, base, maxWait time.Duration, 
 		}
 	} else {
 		f.permanentSince = time.Time{}
+		if f.transientSince.IsZero() {
+			f.transientSince = now
+		}
 	}
-	if !permanent && time.Since(f.since) >= window {
+	if !permanent && time.Since(f.transientSince) >= window {
 		return 0, fmt.Errorf("giving up after %d consecutive failures over %s: %w",
-			f.count, time.Since(f.since).Round(time.Second), err)
+			f.count, time.Since(f.transientSince).Round(time.Second), err)
 	}
 	wait := base
 	for i := 1; i < f.count && wait < maxWait; i++ {

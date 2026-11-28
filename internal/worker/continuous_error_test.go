@@ -206,6 +206,23 @@ func TestWaitingModeReservedPrivateSurvivesUntilStart(t *testing.T) {
 	}
 }
 
+// A long private-video wait must not age the generic failure window: the first
+// transient error afterwards must not end the monitor.
+func TestFailureTrackerPermanentWaitDoesNotAgeTransientWindow(t *testing.T) {
+	var f failureTracker
+	until := func(time.Time) time.Time { return time.Now().Add(time.Hour) }
+	window := 20 * time.Millisecond
+	for i := 0; i < 3; i++ {
+		if _, err := f.record(errPermanent, window, time.Millisecond, time.Millisecond, until); err != nil {
+			t.Fatalf("permanent: %v", err)
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if _, err := f.record(errors.New("network timeout"), window, time.Millisecond, time.Millisecond, until); err != nil {
+		t.Fatalf("first transient error after long permanent wait ended monitor: %v", err)
+	}
+}
+
 // Once start + tolerance has passed, a still-private stream ends in error.
 func TestWaitingModeReservedPrivateErrorsAfterTolerance(t *testing.T) {
 	yt := &scriptedYtDlp{liveErrs: []error{errPermanent}}
