@@ -72,3 +72,11 @@ Webhook 仕様
 運用/デプロイ
 - Kubernetes 環境での実行を想定しており、`internal/k8s` にリコンシリエータと Pod 作成ロジックがあります。`helm/` ディレクトリには Helm チャートの雛形が含まれています。
 - コンテナイメージは `Dockerfile.gateway`, `Dockerfile.worker` などで定義済みです。
+
+## セキュリティ硬化 (Pod / Docker / Helm)
+
+- Worker Pod: `automountServiceAccountToken: false`、`seccompProfile: RuntimeDefault`、非 root (UID 1000)、読み取り専用ルート FS、capabilities 全 drop、`ephemeral-storage` の request/limit を設定します。
+- Gateway Deployment: 非 root (UID 65532)、`seccompProfile: RuntimeDefault`、読み取り専用ルート FS、capabilities 全 drop。Gateway / webhook-demo / worker の各 Dockerfile も非 root で動作します。
+- Dockerfile: ベースは `alpine:3.22`。worker の yt-dlp / streamlink は `--build-arg YT_DLP_VERSION=... STREAMLINK_VERSION=...` でバージョン固定されています。`.dockerignore` で `.git` / `docs` 等をビルドコンテキストから除外しています。
+- RBAC: 実際に使わない `secrets get` と `pods/log` を削除しました。
+- NetworkPolicy (任意): `networkPolicy.enabled=true` で worker Pod の ingress を全拒否し、egress を DNS / gateway (8080) / 公開インターネット (80, 443。プライベート・リンクローカル帯は除外) に限定します。除外 CIDR は `networkPolicy.extraExceptCidrs`、DNS の場所は `networkPolicy.dnsNamespace` / `dnsPodLabels` で調整できます。NetworkPolicy を強制する CNI が必要です。プロキシ経由で外部へ出す場合はプロキシ宛ての許可を別途追加してください。
