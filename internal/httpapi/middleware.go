@@ -15,6 +15,7 @@ import (
 	"golang.org/x/time/rate"
 
 	"github.com/xpadev-net/youtube-stream-tracker/internal/log"
+	"github.com/xpadev-net/youtube-stream-tracker/internal/monitortoken"
 )
 
 const (
@@ -52,8 +53,14 @@ func APIKeyAuth(apiKey string) gin.HandlerFunc {
 	}
 }
 
-// InternalAPIKeyAuth returns a middleware that validates the internal API key.
-func InternalAPIKeyAuth(internalAPIKey string) gin.HandlerFunc {
+// InternalAPIKeyAuth returns a middleware that validates the internal API
+// credential for the monitor named by the :monitor_id path parameter.
+//
+// The preferred credential is the per-monitor token derived from the master
+// internal key (see monitortoken). When allowLegacyKey is true the master
+// key itself is also accepted, so workers started before per-monitor tokens
+// were introduced keep working during an upgrade.
+func InternalAPIKeyAuth(internalAPIKey string, allowLegacyKey bool) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		key := c.GetHeader(HeaderInternalAPIKey)
 		if key == "" {
@@ -62,13 +69,18 @@ func InternalAPIKeyAuth(internalAPIKey string) gin.HandlerFunc {
 			return
 		}
 
-		if subtle.ConstantTimeCompare([]byte(key), []byte(internalAPIKey)) != 1 {
-			RespondUnauthorized(c, "Invalid internal API key")
-			c.Abort()
+		monitorID := c.Param("monitor_id")
+		if monitorID != "" && monitortoken.Verify(internalAPIKey, monitorID, key) {
+			c.Next()
+			return
+		}
+		if allowLegacyKey && subtle.ConstantTimeCompare([]byte(key), []byte(internalAPIKey)) == 1 {
+			c.Next()
 			return
 		}
 
-		c.Next()
+		RespondUnauthorized(c, "Invalid internal API key")
+		c.Abort()
 	}
 }
 
@@ -84,8 +96,8 @@ type visitorEntry struct {
 // visitorHeap implements heap.Interface, ordered by lastSeen (oldest first).
 type visitorHeap []*visitorEntry
 
-func (h visitorHeap) Len() int            { return len(h) }
-func (h visitorHeap) Less(i, j int) bool   { return h[i].lastSeen.Before(h[j].lastSeen) }
+func (h visitorHeap) Len() int           { return len(h) }
+func (h visitorHeap) Less(i, j int) bool { return h[i].lastSeen.Before(h[j].lastSeen) }
 func (h visitorHeap) Swap(i, j int) {
 	h[i], h[j] = h[j], h[i]
 	h[i].index = i

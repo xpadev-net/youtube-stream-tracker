@@ -48,11 +48,12 @@ func main() {
 
 	// Create K8s client
 	k8sClient, err := k8s.NewClient(k8s.Config{
-		InCluster:      cfg.InCluster,
-		KubeConfigPath: cfg.KubeConfigPath,
-		Namespace:      cfg.Namespace,
-		WorkerImage:    cfg.WorkerImage,
-		WorkerImageTag: cfg.WorkerImageTag,
+		InCluster:       cfg.InCluster,
+		KubeConfigPath:  cfg.KubeConfigPath,
+		Namespace:       cfg.Namespace,
+		WorkerImage:     cfg.WorkerImage,
+		WorkerImageTag:  cfg.WorkerImageTag,
+		LegacyWorkerKey: cfg.LegacyWorkerKey,
 
 		WorkerHTTPProxy:  cfg.WorkerHTTPProxy,
 		WorkerHTTPSProxy: cfg.WorkerHTTPSProxy,
@@ -193,7 +194,7 @@ func main() {
 
 	// Internal API (internal API key auth required)
 	internal := router.Group("/internal/v1")
-	internal.Use(httpapi.InternalAPIKeyAuth(cfg.InternalAPIKey))
+	internal.Use(httpapi.InternalAPIKeyAuth(cfg.InternalAPIKey, cfg.AllowLegacyInternalKey))
 	{
 		internal.PUT("/monitors/:monitor_id/status", handler.UpdateMonitorStatus)
 		internal.POST("/monitors/:monitor_id/terminate", handler.TerminateMonitor)

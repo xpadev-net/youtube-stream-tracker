@@ -17,6 +17,8 @@ data:
   {{- if .Values.gateway.trustedProxies }}
   TRUSTED_PROXIES: {{ .Values.gateway.trustedProxies | quote }}
   {{- end }}
+  ALLOW_LEGACY_INTERNAL_KEY: {{ if hasKey .Values.gateway "allowLegacyInternalKey" }}{{ .Values.gateway.allowLegacyInternalKey | ternary "true" "false" | quote }}{{ else }}"true"{{ end }}
+  LEGACY_WORKER_INTERNAL_KEY: {{ .Values.gateway.legacyWorkerInternalKey | default false | ternary "true" "false" | quote }}
   RECONCILIATION_WEBHOOK_URL: {{ .Values.monitoring.reconciliationWebhookUrl | quote }}
   WORKER_IMAGE: {{ .Values.worker.image.repository | quote }}
   WORKER_IMAGE_TAG: {{ .Values.worker.image.tag | quote }}
