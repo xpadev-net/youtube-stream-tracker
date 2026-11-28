@@ -513,3 +513,20 @@ func TestStopExpiredReservationSkipsLiveStream(t *testing.T) {
 		t.Fatalf("stop of live stream: ok=%v err=%v, want skipped", ok, err)
 	}
 }
+
+// The age condition is evaluated on the live object, so a phase re-entered
+// after the caller's snapshot is not matched by a stale candidate.
+func TestUpdateStatusIfOlderThanUsesLiveTimestamp(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	createInPhase(t, s, "age1", model.StatusInitializing, model.DefaultMonitorConfig())
+
+	ok, err := s.UpdateStatusIfOlderThan(ctx, "age1", model.StatusInitializing, model.StatusError, time.Hour)
+	if err != nil || ok {
+		t.Fatalf("fresh phase: ok=%v err=%v, want skipped", ok, err)
+	}
+	ok, err = s.UpdateStatusIfOlderThan(ctx, "age1", model.StatusInitializing, model.StatusError, 0)
+	if err != nil || !ok {
+		t.Fatalf("no min age: ok=%v err=%v, want applied", ok, err)
+	}
+}

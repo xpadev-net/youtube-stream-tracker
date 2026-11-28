@@ -287,11 +287,12 @@ func (r *Reconciler) ReconcileStartup(ctx context.Context) (*ReconcileResult, er
 		// Update monitor status to error. The write is conditional on the
 		// status observed in the snapshot, so a monitor that has moved on
 		// (e.g. to monitoring) is left alone.
-		updated, err := r.repo.UpdateStatusWithCondition(
+		updated, err := r.repo.UpdateStatusIfOlderThan(
 			reconcileCtx,
 			monitorID,
 			monitor.Status,
 			model.StatusError,
+			r.missingPodMinAge,
 		)
 		if err != nil {
 			result.Errors = append(result.Errors, fmt.Sprintf("update status for %s: %v", monitorID, err))

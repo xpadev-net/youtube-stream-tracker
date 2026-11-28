@@ -524,6 +524,21 @@ func (s *Store) UpdateStatusWithCondition(ctx context.Context, id string, curren
 // spec cannot be stale. Returns (nil, false, nil) when the transition did
 // not happen.
 func (s *Store) TransitionStatus(ctx context.Context, id string, current, next model.MonitorStatus) (*model.Monitor, bool, error) {
+	return s.transitionStatus(ctx, id, current, next, 0)
+}
+
+// UpdateStatusIfOlderThan is UpdateStatusWithCondition with an extra
+// condition on the live object: status.phaseTransitionTime must be at least
+// minAge old. A monitor without the timestamp (written by an older gateway)
+// passes. Because the age is read from the same object version that is
+// written, a phase re-entered since the caller's snapshot (e.g. a promotion
+// retried after a revert) is never matched by a stale candidate.
+func (s *Store) UpdateStatusIfOlderThan(ctx context.Context, id string, current, next model.MonitorStatus, minAge time.Duration) (bool, error) {
+	_, ok, err := s.transitionStatus(ctx, id, current, next, minAge)
+	return ok, err
+}
+
+func (s *Store) transitionStatus(ctx context.Context, id string, current, next model.MonitorStatus, minAge time.Duration) (*model.Monitor, bool, error) {
 	live, err := s.getLive(ctx, id)
 	if err != nil {
 		if errors.Is(err, ErrMonitorNotFound) {
@@ -538,6 +553,14 @@ func (s *Store) TransitionStatus(ctx context.Context, id string, current, next m
 	}
 	if !found || model.MonitorStatus(phase) != current {
 		return nil, false, nil
+	}
+
+	if minAge > 0 {
+		if ts, found, _ := unstructured.NestedString(live.Object, "status", "phaseTransitionTime"); found {
+			if t, perr := time.Parse(time.RFC3339, ts); perr == nil && time.Since(t) < minAge {
+				return nil, false, nil
+			}
+		}
 	}
 
 	if err := setPhase(live.Object, next, time.Now()); err != nil {
