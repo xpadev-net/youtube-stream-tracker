@@ -1,5 +1,7 @@
 # Webhook失敗時の監視削除とDASH対応・Graceful Shutdown整備
 
+> 注記（2026-11-28）: 「Webhook失敗時に監視を削除する」挙動は `docs/execplan-20261128-worker-continuous-errors.md` で置き換えられた。以降、Workerはwebhook失敗では terminate を呼ばず、監視を継続して再送する。
+
 
 This ExecPlan is a living document. The sections `Progress`, `Surprises & Discoveries`, `Decision Log`, and `Outcomes & Retrospective` must be kept up to date as work proceeds.
 
