@@ -248,3 +248,122 @@ segC.ts
 		t.Fatalf("segment sequence = %d, want 2", segment.Sequence)
 	}
 }
+
+func newHLSServer(t *testing.T, playlist string) *httptest.Server {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(playlist))
+	}))
+	t.Cleanup(server.Close)
+	return server
+}
+
+const hlsWindow = `#EXTM3U
+#EXT-X-VERSION:3
+#EXT-X-TARGETDURATION:2
+#EXT-X-MEDIA-SEQUENCE:10
+#EXTINF:2.0,
+s10.ts
+#EXTINF:2.0,
+s11.ts
+#EXTINF:2.0,
+s12.ts
+#EXTINF:2.0,
+s13.ts
+`
+
+func TestGetNewSegmentsHLS(t *testing.T) {
+	server := newHLSServer(t, hlsWindow)
+	parser := newTestParser()
+	url := server.URL + "/p.m3u8"
+	ctx := context.Background()
+
+	seqs := func(b *SegmentBatch) []uint64 {
+		var out []uint64
+		for _, s := range b.Segments {
+			out = append(out, s.Sequence)
+		}
+		return out
+	}
+
+	t.Run("nil after returns latest only", func(t *testing.T) {
+		b, err := parser.GetNewSegments(ctx, url, nil, 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := seqs(b); len(got) != 1 || got[0] != 13 || b.Skipped != 0 {
+			t.Fatalf("got %v skipped=%d", got, b.Skipped)
+		}
+	})
+
+	t.Run("returns all segments after reference", func(t *testing.T) {
+		after := &Segment{URL: server.URL + "/s11.ts", Sequence: 11}
+		b, err := parser.GetNewSegments(ctx, url, after, 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := seqs(b); len(got) != 2 || got[0] != 12 || got[1] != 13 || b.Skipped != 0 {
+			t.Fatalf("got %v skipped=%d", got, b.Skipped)
+		}
+	})
+
+	t.Run("nothing new", func(t *testing.T) {
+		after := &Segment{URL: server.URL + "/s13.ts", Sequence: 13}
+		b, err := parser.GetNewSegments(ctx, url, after, 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(b.Segments) != 0 {
+			t.Fatalf("expected no segments, got %v", seqs(b))
+		}
+	})
+
+	t.Run("sequence gap is reported", func(t *testing.T) {
+		after := &Segment{URL: server.URL + "/s5.ts", Sequence: 5}
+		b, err := parser.GetNewSegments(ctx, url, after, 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := seqs(b); len(got) != 4 || got[0] != 10 {
+			t.Fatalf("got %v", got)
+		}
+		if b.Skipped != 4 { // 6,7,8,9
+			t.Fatalf("Skipped = %d, want 4", b.Skipped)
+		}
+	})
+
+	t.Run("cap keeps newest and counts dropped", func(t *testing.T) {
+		after := &Segment{URL: server.URL + "/s10.ts", Sequence: 10}
+		b, err := parser.GetNewSegments(ctx, url, after, 2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := seqs(b); len(got) != 2 || got[0] != 12 || got[1] != 13 {
+			t.Fatalf("got %v", got)
+		}
+		if b.Skipped != 1 {
+			t.Fatalf("Skipped = %d, want 1", b.Skipped)
+		}
+	})
+}
+
+func TestGetNewSegmentsHLSNoMediaSequence(t *testing.T) {
+	server := newHLSServer(t, `#EXTM3U
+#EXT-X-VERSION:3
+#EXT-X-TARGETDURATION:2
+#EXTINF:2.0,
+a.ts
+#EXTINF:2.0,
+b.ts
+`)
+	parser := newTestParser()
+	// Previously analyzed segment slid out; same sequence number, different URL.
+	after := &Segment{URL: server.URL + "/old.ts", Sequence: 1}
+	b, err := parser.GetNewSegments(context.Background(), server.URL+"/p.m3u8", after, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(b.Segments) != 1 || b.Segments[0].URL != server.URL+"/b.ts" {
+		t.Fatalf("got %+v", b.Segments)
+	}
+}

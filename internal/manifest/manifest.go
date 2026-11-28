@@ -68,83 +68,176 @@ func (p *Parser) GetLatestSegment(ctx context.Context, manifestURL string) (*Seg
 
 // getLatestHLSSegment retrieves the latest segment from an HLS manifest.
 func (p *Parser) getLatestHLSSegment(ctx context.Context, manifestURL string) (*Segment, error) {
+	mediapl, baseURL, err := p.fetchHLSMediaPlaylist(ctx, manifestURL)
+	if err != nil {
+		return nil, err
+	}
+	return p.extractLatestFromMediaPlaylist(mediapl, baseURL)
+}
+
+// fetchHLSMediaPlaylist fetches the media playlist for manifestURL. When the
+// URL points at a master playlist, the lowest bandwidth variant is followed.
+func (p *Parser) fetchHLSMediaPlaylist(ctx context.Context, manifestURL string) (*m3u8.MediaPlaylist, *url.URL, error) {
 	req, err := http.NewRequestWithContext(ctx, "GET", manifestURL, nil)
 	if err != nil {
-		return nil, fmt.Errorf("create request: %w", err)
+		return nil, nil, fmt.Errorf("create request: %w", err)
 	}
 
 	resp, err := p.httpClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("fetch manifest: %w", err)
+		return nil, nil, fmt.Errorf("fetch manifest: %w", err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("manifest fetch failed with status %d", resp.StatusCode)
+		return nil, nil, fmt.Errorf("manifest fetch failed with status %d", resp.StatusCode)
 	}
 
 	playlist, listType, err := m3u8.DecodeFrom(resp.Body, true)
 	if err != nil {
-		return nil, fmt.Errorf("decode manifest: %w", err)
+		return nil, nil, fmt.Errorf("decode manifest: %w", err)
 	}
 
 	baseURL, err := url.Parse(manifestURL)
 	if err != nil {
-		return nil, fmt.Errorf("parse manifest URL: %w", err)
+		return nil, nil, fmt.Errorf("parse manifest URL: %w", err)
 	}
 
 	switch listType {
 	case m3u8.MEDIA:
-		mediapl := playlist.(*m3u8.MediaPlaylist)
-		return p.extractLatestFromMediaPlaylist(mediapl, baseURL)
+		return playlist.(*m3u8.MediaPlaylist), baseURL, nil
 	case m3u8.MASTER:
 		// For master playlist, we need to fetch the actual media playlist
 		masterpl := playlist.(*m3u8.MasterPlaylist)
 		if len(masterpl.Variants) == 0 {
-			return nil, fmt.Errorf("no variants in master playlist")
+			return nil, nil, fmt.Errorf("no variants in master playlist")
 		}
 
 		// Pick the lowest bandwidth variant to reduce processing load
 		variant := lowestBandwidthVariant(masterpl.Variants)
 		mediaURL, err := resolveURL(baseURL, variant.URI)
 		if err != nil {
-			return nil, fmt.Errorf("resolve variant URL: %w", err)
+			return nil, nil, fmt.Errorf("resolve variant URL: %w", err)
 		}
 
-		return p.getLatestHLSSegment(ctx, mediaURL)
+		return p.fetchHLSMediaPlaylist(ctx, mediaURL)
 	default:
-		return nil, fmt.Errorf("unknown playlist type")
+		return nil, nil, fmt.Errorf("unknown playlist type")
 	}
+}
+
+// SegmentBatch is the set of segments that appeared after a given segment.
+type SegmentBatch struct {
+	// Segments are the new segments in playback order (oldest first).
+	Segments []*Segment
+	// Skipped is the number of segments that were missed (slid out of the
+	// playlist window, or dropped because of the per-call limit) between the
+	// reference segment and the first returned segment.
+	Skipped uint64
+}
+
+// GetNewSegments returns the segments that appeared after the segment `after`,
+// oldest first, capped at maxSegments (the newest ones are kept when the cap
+// applies; the dropped ones are counted in Skipped). When after is nil only the
+// latest segment is returned. An empty Segments slice means nothing new.
+func (p *Parser) GetNewSegments(ctx context.Context, manifestURL string, after *Segment, maxSegments int) (*SegmentBatch, error) {
+	if isDASHManifestURL(manifestURL) {
+		// DASH support is simplified: only the latest segment is known.
+		seg, err := p.getLatestDASHSegment(ctx, manifestURL)
+		if err != nil {
+			return nil, err
+		}
+		return selectNewSegments([]*Segment{seg}, after, maxSegments), nil
+	}
+
+	mediapl, baseURL, err := p.fetchHLSMediaPlaylist(ctx, manifestURL)
+	if err != nil {
+		return nil, err
+	}
+	segs, err := p.collectHLSSegments(mediapl, baseURL)
+	if err != nil {
+		return nil, err
+	}
+	return selectNewSegments(segs, after, maxSegments), nil
+}
+
+// collectHLSSegments returns all non-nil segments of a media playlist.
+func (p *Parser) collectHLSSegments(mediapl *m3u8.MediaPlaylist, baseURL *url.URL) ([]*Segment, error) {
+	var segs []*Segment
+	for i := uint(0); i < mediapl.Count(); i++ {
+		seg := mediapl.Segments[i]
+		if seg == nil {
+			continue
+		}
+		segmentURL, err := resolveURL(baseURL, seg.URI)
+		if err != nil {
+			return nil, fmt.Errorf("resolve segment URL: %w", err)
+		}
+		segs = append(segs, &Segment{
+			URL:       segmentURL,
+			Duration:  seg.Duration,
+			Sequence:  mediapl.SeqNo + uint64(i),
+			MediaType: "hls",
+		})
+	}
+	if len(segs) == 0 {
+		return nil, fmt.Errorf("no segments in playlist")
+	}
+	return segs, nil
+}
+
+// selectNewSegments picks the segments of all (oldest first) that come after
+// the reference segment.
+func selectNewSegments(all []*Segment, after *Segment, maxSegments int) *SegmentBatch {
+	batch := &SegmentBatch{}
+	latest := all[len(all)-1]
+
+	if after == nil || after.URL == "" {
+		batch.Segments = []*Segment{latest}
+		return batch
+	}
+
+	found := -1
+	for i := len(all) - 1; i >= 0; i-- {
+		if all[i].URL == after.URL && all[i].Sequence == after.Sequence {
+			found = i
+			break
+		}
+	}
+	if found >= 0 {
+		batch.Segments = all[found+1:]
+	} else {
+		for i, seg := range all {
+			if seg.Sequence > after.Sequence {
+				batch.Segments = all[i:]
+				break
+			}
+		}
+		if len(batch.Segments) == 0 && latest.Sequence == after.Sequence && latest.URL != after.URL {
+			// EXT-X-MEDIA-SEQUENCE absent: the sequence stays constant
+			// while the window slides, so detect progress by URL.
+			batch.Segments = []*Segment{latest}
+		}
+		if len(batch.Segments) > 0 && batch.Segments[0].Sequence > after.Sequence+1 {
+			batch.Skipped = batch.Segments[0].Sequence - after.Sequence - 1
+		}
+	}
+
+	if maxSegments > 0 && len(batch.Segments) > maxSegments {
+		drop := len(batch.Segments) - maxSegments
+		batch.Skipped += uint64(drop)
+		batch.Segments = batch.Segments[drop:]
+	}
+	return batch
 }
 
 // extractLatestFromMediaPlaylist extracts the latest segment from a media playlist.
 func (p *Parser) extractLatestFromMediaPlaylist(mediapl *m3u8.MediaPlaylist, baseURL *url.URL) (*Segment, error) {
-	// Find the last non-nil segment
-	var lastSeg *m3u8.MediaSegment
-	var lastIdx int
-	for i := uint(0); i < mediapl.Count(); i++ {
-		seg := mediapl.Segments[i]
-		if seg != nil {
-			lastSeg = seg
-			lastIdx = int(i)
-		}
-	}
-
-	if lastSeg == nil {
-		return nil, fmt.Errorf("no segments in playlist")
-	}
-
-	segmentURL, err := resolveURL(baseURL, lastSeg.URI)
+	segs, err := p.collectHLSSegments(mediapl, baseURL)
 	if err != nil {
-		return nil, fmt.Errorf("resolve segment URL: %w", err)
+		return nil, err
 	}
-
-	return &Segment{
-		URL:       segmentURL,
-		Duration:  lastSeg.Duration,
-		Sequence:  mediapl.SeqNo + uint64(lastIdx),
-		MediaType: "hls",
-	}, nil
+	return segs[len(segs)-1], nil
 }
 
 // IsEndList returns true if the playlist is marked as ended (EXT-X-ENDLIST).
