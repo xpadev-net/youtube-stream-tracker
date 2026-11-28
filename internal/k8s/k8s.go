@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"path/filepath"
+	"strconv"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -48,8 +49,9 @@ type Client struct {
 	// instead of a per-monitor token (rolling-upgrade compatibility).
 	legacyWorkerKey bool
 
-	workerHTTPProxy  string
-	workerHTTPSProxy string
+	workerManifestMaxBytes int64
+	workerHTTPProxy        string
+	workerHTTPSProxy       string
 }
 
 // Config holds configuration for creating a K8s client.
@@ -66,6 +68,8 @@ type Config struct {
 	// on every worker Pod. They never affect this process's own traffic.
 	WorkerHTTPProxy  string
 	WorkerHTTPSProxy string
+	// WorkerManifestMaxBytes, when > 0, is set as MANIFEST_MAX_BYTES on every worker Pod.
+	WorkerManifestMaxBytes int64
 }
 
 // BuildRESTConfig builds the *rest.Config used to talk to the Kubernetes
@@ -124,6 +128,8 @@ func NewClient(cfg Config) (*Client, error) {
 
 		workerHTTPProxy:  cfg.WorkerHTTPProxy,
 		workerHTTPSProxy: cfg.WorkerHTTPSProxy,
+
+		workerManifestMaxBytes: cfg.WorkerManifestMaxBytes,
 	}, nil
 }
 
@@ -240,6 +246,10 @@ func (c *Client) CreateWorkerPod(ctx context.Context, params CreatePodParams) (*
 	}
 	if httpsProxy != "" {
 		envVars = append(envVars, corev1.EnvVar{Name: "HTTPS_PROXY", Value: httpsProxy})
+	}
+
+	if c.workerManifestMaxBytes > 0 {
+		envVars = append(envVars, corev1.EnvVar{Name: "MANIFEST_MAX_BYTES", Value: strconv.FormatInt(c.workerManifestMaxBytes, 10)})
 	}
 
 	// Add metadata if present

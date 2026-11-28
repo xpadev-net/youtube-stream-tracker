@@ -2,6 +2,7 @@ package manifest
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -423,19 +424,23 @@ func TestGetNewSegmentsEndedEmptyPlaylist(t *testing.T) {
 }
 
 func TestManifestBodyLimit(t *testing.T) {
-	big := hlsWindow + "#" + strings.Repeat("x", maxManifestBytes) + "\n"
+	parser := newTestParser()
+	parser.maxManifestBytes = 4096
+	big := hlsWindow + "#" + strings.Repeat("x", 4096) + "\n"
 	server := newHLSServer(t, big)
-	if _, err := newTestParser().GetNewSegments(context.Background(), server.URL+"/big.m3u8", nil, 5); err == nil || !strings.Contains(err.Error(), "exceeds max size") {
+	if _, err := parser.GetNewSegments(context.Background(), server.URL+"/big.m3u8", nil, 5); err == nil || !strings.Contains(err.Error(), "exceeds max size") {
 		t.Fatalf("err = %v, want size limit error", err)
 	}
 }
 
 func TestDASHManifestBodyLimit(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte("<MPD>" + strings.Repeat(" ", maxManifestBytes) + "</MPD>"))
+		_, _ = w.Write([]byte("<MPD>" + strings.Repeat(" ", 4096) + "</MPD>"))
 	}))
 	defer server.Close()
-	if _, err := newTestParser().GetLatestSegment(context.Background(), server.URL+"/a.mpd"); err == nil || !strings.Contains(err.Error(), "exceeds max size") {
+	parser := newTestParser()
+	parser.maxManifestBytes = 4096
+	if _, err := parser.GetLatestSegment(context.Background(), server.URL+"/a.mpd"); err == nil || !strings.Contains(err.Error(), "exceeds max size") {
 		t.Fatalf("err = %v, want size limit error", err)
 	}
 }
@@ -471,5 +476,70 @@ func TestGetNewSegmentsSelfReferencingMasterPlaylist(t *testing.T) {
 	}
 	if got := atomic.LoadInt32(&hits); got > maxMasterDepth+1 {
 		t.Fatalf("requests = %d, want <= %d", got, maxMasterDepth+1)
+	}
+}
+
+// longLivePlaylist builds a media playlist like a 12h-DVR YouTube live:
+// n segments of 5s with long (~350B) absolute URLs.
+func longLivePlaylist(n int) string {
+	var b strings.Builder
+	b.WriteString("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:5\n#EXT-X-MEDIA-SEQUENCE:1000\n")
+	pad := strings.Repeat("a", 250)
+	for i := 0; i < n; i++ {
+		fmt.Fprintf(&b, "#EXTINF:5.000,\nhttps://rr1---sn-example.googlevideo.com/videoplayback/id/%s/seq/%d/%s.ts\n", pad, 1000+i, "x")
+	}
+	return b.String()
+}
+
+// A ~12h DVR playlist (>2 MiB, the old cap) parses under the default limit.
+func TestLongLivePlaylistUnderDefaultLimit(t *testing.T) {
+	const n = 9000
+	body := longLivePlaylist(n)
+	if len(body) <= 2*1024*1024 {
+		t.Fatalf("fixture too small: %d bytes", len(body))
+	}
+	server := newHLSServer(t, body)
+	parser := newTestParser()
+	parser.maxManifestBytes = DefaultMaxManifestBytes
+
+	batch, err := parser.GetNewSegments(context.Background(), server.URL+"/long.m3u8", nil, 5)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(batch.Segments) != 1 || batch.Segments[0].Sequence != 1000+n-1 {
+		t.Fatalf("batch = %+v", batch)
+	}
+	// Following up with the previous latest segment yields only newer ones.
+	after := &Segment{URL: batch.Segments[0].URL, Sequence: batch.Segments[0].Sequence}
+	batch, err = parser.GetNewSegments(context.Background(), server.URL+"/long.m3u8", after, 5)
+	if err != nil || len(batch.Segments) != 0 {
+		t.Fatalf("batch = %+v err = %v", batch, err)
+	}
+}
+
+// The same playlist is rejected when the configured cap is below its size.
+func TestLongLivePlaylistOverConfiguredLimit(t *testing.T) {
+	server := newHLSServer(t, longLivePlaylist(9000))
+	parser := newTestParser()
+	parser.maxManifestBytes = 2 * 1024 * 1024
+	if _, err := parser.GetNewSegments(context.Background(), server.URL+"/long.m3u8", nil, 5); err == nil || !strings.Contains(err.Error(), "exceeds max size") {
+		t.Fatalf("err = %v, want size limit error", err)
+	}
+}
+
+func BenchmarkLongLivePlaylist(b *testing.B) {
+	body := longLivePlaylist(9000)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(body))
+	}))
+	defer server.Close()
+	parser := newTestParser()
+	parser.maxManifestBytes = DefaultMaxManifestBytes
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := parser.GetNewSegments(context.Background(), server.URL+"/long.m3u8", nil, 5); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

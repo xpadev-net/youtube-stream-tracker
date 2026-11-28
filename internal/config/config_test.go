@@ -18,7 +18,7 @@ func clearEnv(t *testing.T) {
 		"MONITOR_ID", "STREAM_URL", "CALLBACK_URL", "CONFIG_JSON", "METADATA_JSON",
 		"WAITING_MODE_INITIAL_INTERVAL", "WAITING_MODE_DELAYED_INTERVAL",
 		"MANIFEST_FETCH_TIMEOUT", "MANIFEST_REFRESH_INTERVAL", "SEGMENT_FETCH_TIMEOUT",
-		"SEGMENT_MAX_BYTES", "ANALYSIS_INTERVAL", "BLACKOUT_THRESHOLD",
+		"SEGMENT_MAX_BYTES", "MANIFEST_MAX_BYTES", "ANALYSIS_INTERVAL", "BLACKOUT_THRESHOLD",
 		"SILENCE_THRESHOLD", "DELAY_THRESHOLD",
 	} {
 		t.Setenv(k, "")
@@ -140,7 +140,7 @@ func TestLoadWorkerConfig(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.AnalysisInterval != 10*time.Second || cfg.SegmentMaxBytes != 10*1024*1024 {
+	if cfg.AnalysisInterval != 10*time.Second || cfg.SegmentMaxBytes != 10*1024*1024 || cfg.ManifestMaxBytes != 16*1024*1024 {
 		t.Fatalf("defaults: %+v", cfg)
 	}
 }
@@ -151,6 +151,9 @@ func TestLoadWorkerConfigInvalid(t *testing.T) {
 		{"ANALYSIS_INTERVAL", "0s"},
 		{"SEGMENT_MAX_BYTES", "big"},
 		{"SEGMENT_MAX_BYTES", "0"},
+		{"MANIFEST_MAX_BYTES", "0"},
+		{"MANIFEST_MAX_BYTES", "-1"},
+		{"MANIFEST_MAX_BYTES", "big"},
 		{"MANIFEST_FETCH_TIMEOUT", "-5s"},
 	}
 	for _, c := range cases {
