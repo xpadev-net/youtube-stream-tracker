@@ -3,15 +3,18 @@ package k8s
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 
 	"github.com/xpadev-net/youtube-stream-tracker/internal/k8s/apis/streamtracker/v1alpha1"
 	"github.com/xpadev-net/youtube-stream-tracker/internal/k8s/store"
@@ -327,14 +330,29 @@ func TestReconcileStartupMissingPodCreatedDuringGraceStaysActive(t *testing.T) {
 	r.missingPodGrace = 300 * time.Millisecond
 	createInitializingMonitor(t, s, "racy")
 
+	// The first live Pod GET reports NotFound and signals a goroutine to
+	// create the Pod (not from inside the reactor, which would re-enter the
+	// fake clientset). Only the post-grace re-check can then see it.
+	var gets atomic.Int32
+	firstGet := make(chan struct{})
+	cs.PrependReactor("get", "pods", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		if gets.Add(1) == 1 {
+			close(firstGet)
+			return true, nil, apierrors.NewNotFound(corev1.Resource("pods"), PodNamePrefix+"racy")
+		}
+		return false, nil, nil
+	})
 	go func() {
-		time.Sleep(60 * time.Millisecond)
+		<-firstGet
 		addWorkerPod(t, cs, "racy")
 	}()
 
 	result, err := r.ReconcileStartup(context.Background())
 	if err != nil {
 		t.Fatal(err)
+	}
+	if n := gets.Load(); n < 2 {
+		t.Errorf("Pod GET count = %d, want the grace re-check to run (>= 2)", n)
 	}
 	if result.MissingPods != 0 {
 		t.Errorf("MissingPods = %d, want 0", result.MissingPods)
